@@ -132,6 +132,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/logout", post(logout))
         .route("/api/password", post(password))
+        .route("/api/settings/lawyer", post(default_lawyer))
         .route("/api/cases", get(cases).post(add))
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
@@ -242,10 +243,7 @@ async fn setup(
     if !(8..=256).contains(&input.password.chars().count()) {
         return Err(invalid("비밀번호는 8~256자여야 합니다."));
     }
-    let lawyer_name = representative_name(&input.lawyer_name)?;
-    if lawyer_name.is_empty() {
-        return Err(invalid("변호사 실명을 입력하세요."));
-    }
+    let lawyer_name = required_lawyer_name(&input.lawyer_name)?;
     let auth = app.auth.clone();
     let session = blocking(move || auth.setup(&input.password, &lawyer_name))
         .await?
@@ -350,6 +348,7 @@ async fn bootstrap(
         let s=&app.settings;
         Ok(Json(json!({"csrf_token":app.auth.csrf(&session.0),"timezone":s.timezone.name(),"session_days":s.session_days,
             "build":app.build,"diagnostics_available":true,"google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
+            "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -489,6 +488,31 @@ fn representative_name(name: &str) -> Reply<String> {
         return Err(invalid("변호사 실명을 입력하세요."));
     }
     Ok(name.to_owned())
+}
+
+fn required_lawyer_name(name: &str) -> Reply<String> {
+    let name = representative_name(name)?;
+    if name.is_empty() {
+        return Err(invalid("변호사 실명을 입력하세요."));
+    }
+    Ok(name)
+}
+
+#[derive(Deserialize)]
+struct DefaultLawyer {
+    name: String,
+}
+
+async fn default_lawyer(
+    State(app): State<Arc<App>>,
+    Json(input): Json<DefaultLawyer>,
+) -> Reply<Json<Value>> {
+    let name = required_lawyer_name(&input.name)?;
+    blocking(move || {
+        app.store.set_default_lawyer(&name)?;
+        Ok(Json(json!({"lawyer_name":name})))
+    })
+    .await
 }
 
 async fn case_representative(

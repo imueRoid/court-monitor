@@ -139,6 +139,10 @@ impl Store {
             if !has_representative {
                 db.execute("ALTER TABLE cases ADD COLUMN representative TEXT NOT NULL DEFAULT ''", [])?;
             }
+            let has_origin = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='higher_case_origin')", [], |r| r.get::<_, bool>(0))?;
+            if !has_origin {
+                db.execute("ALTER TABLE cases ADD COLUMN higher_case_origin TEXT NOT NULL DEFAULT ''", [])?;
+            }
             Ok(())
         })?;
         Ok(this)
@@ -183,7 +187,7 @@ impl Store {
                 let existing = db.query_row("SELECT id FROM cases WHERE court=?1 AND case_number=?2 AND party=?3", values, |r| r.get(0)).optional()?;
                 let id = if let Some(id) = existing {
                     if let Some(name) = &case.representative {
-                        db.execute("UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND representative!=?1",
+                        db.execute("UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND representative!=?1 AND state!='other_counsel'",
                             params![name, at, id])?;
                     }
                     id
@@ -214,7 +218,7 @@ impl Store {
     pub fn refresh(&self, id: &str) -> Result<bool> {
         self.write(|db| {
             Ok(db.execute(
-                "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
+                "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2 AND state!='other_counsel'",
                 params![now(), id],
             )? != 0)
         })
@@ -224,30 +228,31 @@ impl Store {
         self.write(|db| {
             let time = now();
             let updated = db.execute(
-                "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3",
+                "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND state!='other_counsel'",
                 params![if apply_all { "" } else { name }, time, id],
             )? != 0;
             if updated && apply_all {
-                set_meta(db, "lawyer_name", name)?;
-                db.execute(
-                    "UPDATE cases SET manual=1,next_check=?1 WHERE representative='' AND active=1",
-                    [time],
-                )?;
+                save_default_lawyer(db, name, time)?;
             }
             Ok(updated)
         })
     }
 
+    pub fn set_default_lawyer(&self, name: &str) -> Result<()> {
+        self.write(|db| save_default_lawyer(db, name, now()))
+    }
+
     pub fn active(&self, id: &str, active: bool) -> Result<bool> {
-        self.write(|db| Ok(db.execute("UPDATE cases SET active=?1,next_check=CASE WHEN ?1 THEN ?2 ELSE next_check END WHERE id=?3",
+        self.write(|db| Ok(db.execute("UPDATE cases SET active=?1,next_check=CASE WHEN ?1 THEN ?2 ELSE next_check END WHERE id=?3 AND state!='other_counsel'",
             params![active,now(),id])? != 0))
     }
 
     pub fn detail_refresh(&self, id: &str) -> Result<Option<Value>> {
         self.write(|db| {
-            let row = db.query_row("SELECT snapshot,manual,lease_until,last_checked,detail_refresh_at FROM cases WHERE id=?1", [id], |r|
-                Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,f64>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,f64>(4)?))).optional()?;
-            let Some((snapshot,manual,lease,checked,last)) = row else { return Ok(None); };
+            let row = db.query_row("SELECT snapshot,manual,lease_until,last_checked,detail_refresh_at,state FROM cases WHERE id=?1", [id], |r|
+                Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,f64>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,f64>(4)?,r.get::<_,String>(5)?))).optional()?;
+            let Some((snapshot,manual,lease,checked,last,state)) = row else { return Ok(None); };
+            if state == "other_counsel" { return Ok(Some(json!({"queued":false,"reason":"other_counsel"}))); }
             let observed = Observation::read(&snapshot)?;
             let at = now();
             let has_detail = if observed.order() { observed.summary.contains_key("확정 여부") }
@@ -324,8 +329,12 @@ impl Store {
         ];
         match scope {
             CaseScope::All => {}
-            CaseScope::Ongoing => predicates.push("NOT case_finished(c.snapshot)"),
-            CaseScope::Finished => predicates.push("case_finished(c.snapshot)"),
+            CaseScope::Ongoing => {
+                predicates.push("NOT (case_finished(c.snapshot) OR c.state='other_counsel')")
+            }
+            CaseScope::Finished => {
+                predicates.push("(case_finished(c.snapshot) OR c.state='other_counsel')")
+            }
         };
         let filter = if predicates.is_empty() {
             String::new()
@@ -333,7 +342,7 @@ impl Store {
             format!("WHERE {}", predicates.join(" AND "))
         };
         let (total, finished, monitoring, waiting): (i64, i64, i64, i64) = db.query_row(
-            "WITH status AS MATERIALIZED (SELECT active,state,next_check,case_finished(snapshot) AS finished FROM cases)
+            "WITH status AS MATERIALIZED (SELECT active,state,next_check,(case_finished(snapshot) OR state='other_counsel') AS finished FROM cases)
             SELECT COUNT(*),COALESCE(SUM(finished),0),COALESCE(SUM(active=1 AND (NOT finished OR next_check IS NOT NULL)),0),
             COALESCE(SUM(active=1 AND NOT finished AND state='awaiting_order'),0) FROM status",
             [],
@@ -358,7 +367,8 @@ impl Store {
         let pages = count.div_ceil(size).max(1);
         let page = page.min(pages);
         let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error
-            FROM cases c LEFT JOIN (SELECT case_id, SUM(payload_hash!=synced_hash) AS pending, MAX(last_error) AS error FROM events GROUP BY case_id) e
+            FROM cases c LEFT JOIN (SELECT e.case_id, SUM(e.payload_hash!=e.synced_hash) AS pending, MAX(e.last_error) AS error
+                FROM events e JOIN cases owner ON owner.id=e.case_id WHERE owner.state!='other_counsel' GROUP BY e.case_id) e
             ON e.case_id=c.id {filter} ORDER BY upcoming_key(c.snapshot) ASC NULLS LAST,c.created DESC,c.id DESC LIMIT {size} OFFSET {}",size*(page-1));
         let mut statement = db.prepare(&query)?;
         let mut rows = statement.query(params_from_iter(terms.iter()))?;
@@ -380,6 +390,7 @@ impl Store {
                 observed.counsel = None;
             }
             let number = row.get::<_, String>("case_number")?;
+            let state = row.get::<_, String>("state")?;
             let verdict_day: String = row.get("verdict_day")?;
             let next_hearing = observed.next(moment);
             let judgment_stage = observed.judgment_stage(&today, next_hearing, &verdict_day);
@@ -389,7 +400,8 @@ impl Store {
                 &observed.case_category
             };
             cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
-                "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
+                "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":state,
+                "higher_case_origin":row.get::<_,String>("higher_case_origin")?,
                 "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
@@ -399,7 +411,7 @@ impl Store {
                 "progress_interval":if observed.order(){Value::Null}else{observed.interval(moment)}}));
         }
         let pending: i64 = db.query_row(
-            "SELECT COUNT(*) FROM events WHERE payload_hash!=synced_hash",
+            "SELECT COUNT(*) FROM events e JOIN cases c ON c.id=e.case_id WHERE e.payload_hash!=e.synced_hash AND c.state!='other_counsel'",
             [],
             |r| r.get(0),
         )?;
@@ -494,11 +506,30 @@ impl Store {
         })
     }
 
+    pub fn initialize_higher_case_checks(&self, at: f64, settings: &Settings) -> Result<()> {
+        self.write(|db| {
+            if meta::<bool>(db, "higher_case_checks_initialized")?.unwrap_or(false) {
+                return Ok(());
+            }
+            let mut stmt = db.prepare("SELECT id,snapshot FROM cases WHERE active AND state='done' AND next_check IS NULL ORDER BY last_checked DESC")?;
+            let mut rows = stmt.query([])?;
+            let mut due = at;
+            while let Some(row) = rows.next()? {
+                let Ok(observed) = Observation::read(&row.get::<_,String>(1)?) else { continue; };
+                if observed.registered_higher_cases.is_empty() && possible_higher_case(&observed) {
+                    db.execute("UPDATE cases SET next_check=?1 WHERE id=?2", params![due, row.get::<_,String>(0)?])?;
+                    due += settings.request_gap_seconds.max(30) as f64;
+                }
+            }
+            set_meta(db, "higher_case_checks_initialized", true)
+        })
+    }
+
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
             let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative
-                FROM cases WHERE (active OR manual) AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
+                FROM cases WHERE (active OR manual) AND state!='other_counsel' AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
             let today = moment.date_naive().to_string();
@@ -526,13 +557,12 @@ impl Store {
 
     pub fn complete(&self, job: &CaseJob, mut o: Observation, at: f64, s: &Settings) -> Result<()> {
         self.write(|db| {
-            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative FROM cases WHERE id=?1 AND lease_token=?2",
-                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
-            let Some((manual,day,count,count_day,snapshot,representative)) = row else { return Ok(()); };
-            let current_lawyer = if representative.is_empty() {
-                meta::<String>(db, "lawyer_name")?.unwrap_or_default()
-            } else { representative };
-            if current_lawyer != job.lawyer_name {
+            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative,active,higher_case_origin FROM cases WHERE id=?1 AND lease_token=?2",
+                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?))).optional()?;
+            let Some((manual,day,count,count_day,snapshot,representative,active,origin)) = row else { return Ok(()); };
+            let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
+            let current_lawyer = if representative.is_empty() { &default_lawyer } else { &representative };
+            if current_lawyer != &job.lawyer_name {
                 db.execute("UPDATE cases SET manual=1,next_check=?1,lease_until=0,lease_token='' WHERE id=?2",
                     params![at,job.id])?;
                 return Ok(());
@@ -544,6 +574,15 @@ impl Store {
                 previous.summary.clear();
             }
             o.retain_judgment(&previous);
+            o.registered_higher_cases = previous.registered_higher_cases;
+            if !origin.is_empty() && crate::domain::docket::counsel::different_party_attorney(&o.party_attorneys, &default_lawyer) {
+                db.execute("UPDATE cases SET state='other_counsel',active=0,manual=0,snapshot=?1,last_checked=?2,next_check=NULL,
+                    last_error='',failures=0,lease_until=0,lease_token='' WHERE id=?3", params![serde_json::to_string(&o)?,at,job.id])?;
+                return log(db,&job.id,at,"info","상급심에 다른 대리인이 확인되어 자동 조회를 종료했습니다.");
+            }
+            if active && o.order() {
+                register_higher_cases(db, job, &mut o, at)?;
+            }
             if o.counsel == previous.counsel && (current_lawyer.is_empty() || o.counsel.is_some()) {
                 o.opponent_filings.extend(previous.opponent_filings);
             }
@@ -551,7 +590,7 @@ impl Store {
             let plan = schedule(s,moment,&o,&day,count,&count_day);
             let today = local(at, chrono_tz::Asia::Seoul).date_naive();
             let deadline = if current_lawyer.is_empty() || o.counsel.is_some() {
-                judgment_deadline(&o, &job.number, &current_lawyer, today)
+                judgment_deadline(&o, &job.number, current_lawyer, today)
             } else {
                 JudgmentDeadline::None
             };
@@ -569,7 +608,7 @@ impl Store {
                 observe_event(db, job, hearing, &o, &signatures, moment)?;
             }
             if let Some(docket) = o.docket.as_ref().filter(|_| o.counsel.is_some() && o.warnings.is_empty()) {
-                for reminder in docket.reminders(&job.number, &o.case_category, &current_lawyer, today) {
+                for reminder in docket.reminders(&job.number, &o.case_category, current_lawyer, today) {
                     observe_reminder(db, job, reminder, at)?;
                 }
             }
@@ -622,8 +661,9 @@ impl Store {
 
     pub fn claim_event(&self, at: f64) -> Result<Option<Event>> {
         self.write(|db| {
-            let mut event = db.query_row("SELECT * FROM events WHERE payload_hash!=synced_hash AND next_sync<=?1 AND lease_until<=?1
-                ORDER BY next_sync LIMIT 1",[at],event_row).optional()?;
+            let mut event = db.query_row("SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
+                WHERE c.state!='other_counsel' AND e.payload_hash!=e.synced_hash AND e.next_sync<=?1 AND e.lease_until<=?1
+                ORDER BY e.next_sync LIMIT 1",[at],event_row).optional()?;
             if let Some(event) = &mut event {
                 event.lease = hex::encode(random::<16>()?);
                 db.execute("UPDATE events SET lease_token=?1,lease_until=?2 WHERE id=?3",params![event.lease,at+180.0,event.id])?;
@@ -666,6 +706,61 @@ pub fn calendar_target(db: &Connection, target: &str) -> Result<()> {
             [now()],
         )?;
         set_meta(db, "calendar_target", target)?;
+    }
+    Ok(())
+}
+
+fn possible_higher_case(observed: &Observation) -> bool {
+    let number = observed.text("상소사건번호");
+    (!number.is_empty() && number != crate::domain::UNKNOWN)
+        || observed.progress.iter().flatten().any(|row| {
+            ["이심", "항소장", "항고장", "상고장"]
+                .iter()
+                .any(|word| row.content.contains(word))
+        })
+}
+
+fn register_higher_cases(
+    db: &Connection,
+    job: &CaseJob,
+    observed: &mut Observation,
+    at: f64,
+) -> Result<()> {
+    let Some(party) = &observed.higher_case_party else {
+        return Ok(());
+    };
+    let origin = format!("{} {}", job.court, job.number);
+    for link in &observed.higher_cases {
+        if !observed.registered_higher_cases.insert(link.clone()) {
+            continue;
+        }
+        let id = hex::encode(random::<16>()?);
+        let inserted = db.execute(
+            "INSERT INTO cases (id,court,case_number,party,next_check,created,higher_case_origin) VALUES (?1,?2,?3,?4,?5,?5,?6)
+             ON CONFLICT(court,case_number,party) DO NOTHING",
+            params![id, link.court, link.number, party, at, origin],
+        )?;
+        if inserted != 0 {
+            log(
+                db,
+                &job.id,
+                at,
+                "info",
+                &format!("상급심 자동 등록 · {} {}", link.court, link.number),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn save_default_lawyer(db: &Connection, name: &str, time: f64) -> Result<()> {
+    if meta::<String>(db, "lawyer_name")?.as_deref() != Some(name) {
+        set_meta(db, "lawyer_name", name)?;
+        db.execute(
+            "UPDATE cases SET manual=1,next_check=?1 WHERE representative='' AND active=1
+             AND (state!='done' OR next_check IS NOT NULL OR manual)",
+            [time],
+        )?;
     }
     Ok(())
 }
@@ -852,6 +947,128 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_case_followups_are_registered_once_and_stop_only_with_other_counsel() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at = now() + 1.0;
+        store.set_default_lawyer("김가상")?;
+        let parent = &store.import(&[CaseInput {
+            court: "가상지방법원".into(),
+            case_number: "2025카단1".into(),
+            party: "김의뢰".into(),
+            representative: None,
+        }])?[0];
+        store.write(|db| {
+            let previous = json!({"summary":{"판결 주문":"기각","확정 여부":"확정됨 (2025.02.01)"},
+                "progress":[{"day":"2025-02-01","content":"즉시항고장 제출","result":""}]});
+            db.execute(
+                "UPDATE cases SET state='done',snapshot=?1,next_check=NULL WHERE id=?2",
+                params![previous.to_string(), parent],
+            )?;
+            Ok(())
+        })?;
+        assert!(store.claim_case(at, &settings)?.is_none());
+        store.initialize_higher_case_checks(at, &settings)?;
+        store.initialize_higher_case_checks(at + 30.0, &settings)?;
+        let lookup = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(&lookup.id, parent);
+        let complaint = crate::domain::CaseReference {
+            court: "가상고등법원".into(),
+            number: "2025라2".into(),
+        };
+        let supreme = crate::domain::CaseReference {
+            court: "가상대법원".into(),
+            number: "2025마3".into(),
+        };
+        let transfer = Observation {
+            summary: [
+                ("판결 주문".into(), "기각".into()),
+                ("확정 여부".into(), "확정됨 (2025.02.01)".into()),
+            ]
+            .into(),
+            higher_case_party: Some("김의뢰".into()),
+            higher_cases: [complaint.clone()].into(),
+            ..Default::default()
+        };
+        store.complete(&lookup, transfer.clone(), at, &settings)?;
+        store.refresh(parent)?;
+        let next = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(&next.id, parent);
+        store.complete(&next, transfer, at, &settings)?;
+        let lookup = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(lookup.number, complaint.number);
+        assert_eq!(lookup.party, "김의뢰");
+        let id = lookup.id.clone();
+        let hearing = Hearing {
+            day: local(at + 86400.0, settings.timezone)
+                .date_naive()
+                .to_string(),
+            clock: "10:00".into(),
+            kind: "심문".into(),
+            ..Default::default()
+        };
+        store.complete(
+            &lookup,
+            Observation {
+                hearings: vec![hearing],
+                ..Default::default()
+            },
+            at,
+            &settings,
+        )?;
+        assert_eq!(
+            store.page("", 1, 10, CaseScope::Ongoing, settings.timezone, false)?["total"],
+            1
+        );
+        assert_eq!(store.events(&id)?.len(), 1);
+        store.refresh(&id)?;
+        let lookup = store.claim_case(at, &settings)?.unwrap();
+        let second_transfer = Observation {
+            summary: [
+                ("판결 주문".into(), "항고 기각".into()),
+                ("확정 여부".into(), "확정됨 (2025.02.10)".into()),
+            ]
+            .into(),
+            higher_case_party: Some("김의뢰".into()),
+            higher_cases: [supreme.clone()].into(),
+            party_attorneys: Some(["김가상".into(), "박가상".into()].into()),
+            ..Default::default()
+        };
+        store.complete(&lookup, second_transfer, at, &settings)?;
+        let lookup = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(lookup.number, supreme.number);
+        let supreme_id = lookup.id.clone();
+        store.complete(
+            &lookup,
+            Observation {
+                party_attorneys: Some(["박가상".into()].into()),
+                ..Default::default()
+            },
+            at,
+            &settings,
+        )?;
+        assert!(!store.refresh(&supreme_id)?);
+        assert!(!store.active(&supreme_id, true)?);
+        assert_eq!(store.detail_refresh(&supreme_id)?.unwrap()["queued"], false);
+        assert!(store.claim_case(at + 86400.0, &settings)?.is_none());
+        let result = store.page("", 1, 10, CaseScope::Finished, settings.timezone, false)?;
+        assert_eq!(result["total"], 3);
+        let child = result["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == supreme_id)
+            .unwrap();
+        assert_eq!(child["state"], "other_counsel");
+        assert_eq!(child["higher_case_origin"], "가상고등법원 2025라2");
+        assert_eq!(child["active"], 0);
+        assert!(child["next_check"].is_null());
+        assert_eq!(result["metrics"]["ongoing"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn bulk_counsel_is_a_default_and_unmatched_cases_keep_their_input() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
@@ -887,6 +1104,28 @@ mod tests {
             assert!(row["observed"]["counsel"].is_null());
             assert_eq!(row["refresh_pending"], true);
         }
+        assert_eq!(find(2)["lawyer_name"], "다른변호사");
+        assert_eq!(find(2)["refresh_pending"], false);
+
+        store.active(&ids[1], false)?;
+        store.write(|db| {
+            db.execute("UPDATE cases SET manual=0", [])?;
+            Ok(())
+        })?;
+        store.set_default_lawyer("이가상")?;
+        let page = store.page("", 1, 10, CaseScope::All, chrono_tz::Asia::Seoul, false)?;
+        let find = |index: usize| {
+            page["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == ids[index])
+                .unwrap()
+        };
+        assert_eq!(find(0)["lawyer_name"], "이가상");
+        assert_eq!(find(0)["refresh_pending"], true);
+        assert_eq!(find(1)["lawyer_name"], "이가상");
+        assert_eq!(find(1)["refresh_pending"], false);
         assert_eq!(find(2)["lawyer_name"], "다른변호사");
         assert_eq!(find(2)["refresh_pending"], false);
         Ok(())

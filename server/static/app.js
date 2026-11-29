@@ -85,6 +85,7 @@ function judgmentStage(row) {
   return "before_verdict";
 }
 function caseBadge(row) {
+  if (row.state === "other_counsel") return node("span", "다른 대리인 · 조회 종료", "badge pause");
   if (!row.active) return node("span", "일시중지", "badge pause");
   const stage = judgmentStage(row);
   const label = stage === "before_verdict" ? (row.state === "pending" ? "pending" : "monitoring") : stage;
@@ -162,12 +163,12 @@ function renderCases(){
     const hearing=row.next_hearing;
     const day=node("td",hearing?hearingText(hearing):"확인된 차회 기일 없음");
     const checked=node("td",fmt(row.last_checked));
-    checked.append(node("div",`다음: ${row.active?fmt(row.next_check):"일시중지"}`,"muted"));
+    checked.append(node("div",`다음: ${row.state==="other_counsel"?"조회 종료":row.active?fmt(row.next_check):"일시중지"}`,"muted"));
     const sync=node("td",row.calendar_pending?`${row.calendar_pending}건 대기`:"반영 완료 / 일정 없음");
     if(row.calendar_error)sync.append(node("div",row.calendar_error,"error"));
     const actions=node("td");
     const group=node("div",undefined,"row-actions");
-    group.append(button("지금 확인",()=>api(`/cases/${row.id}/refresh`,{})),button(row.active?"중지":"재개",()=>api(`/cases/${row.id}/active`,{active:!row.active})));
+    if(row.state!=="other_counsel")group.append(button("지금 확인",()=>api(`/cases/${row.id}/refresh`,{})),button(row.active?"중지":"재개",()=>api(`/cases/${row.id}/active`,{active:!row.active})));
     actions.append(group);
     tr.append(checkCell,caseCell,node("td",row.party),status,day,checked,sync,actions);
     table.append(tr);
@@ -215,7 +216,7 @@ function renderDetail(row) {
   $("detail-title").textContent = `${row.court} ${row.case_number} · ${row.party}`;
   const representative = $("representative-settings");
   const counsel = row.observed?.counsel;
-  representative.hidden = typeof row.lawyer_name !== "string";
+  representative.hidden = typeof row.lawyer_name !== "string" || row.state === "other_counsel";
   if (representative.dataset.caseId !== row.id) {
     representative.dataset.caseId = row.id;
     representative.open = !counsel;
@@ -239,6 +240,12 @@ function renderDetail(row) {
   $("detail-time").textContent = `최근 확인 ${fmt(row.last_checked)}${pending}${service}`;
   const detail = $("detail");
   detail.replaceChildren(node("dt", "사건 종류"), node("dd", row.case_category || "확인되지 않음"));
+  if (row.higher_case_origin) {
+    detail.append(node("dt", "자동 등록 출처"), node("dd", row.higher_case_origin));
+  }
+  if (row.state === "other_counsel") {
+    detail.append(node("dt", "조회 상태"), node("dd", "법원 명단에서 해당 당사자의 다른 대리인이 확인되어 조회를 종료했습니다."));
+  }
   if (stage === "checking_order" || stage === "decided") {
     const fields = ["판결 주문", "선고일자"];
     if (stage === "decided") fields.push("상소제기 여부", "상소사건번호", "확정 여부");
@@ -272,6 +279,7 @@ function renderProgress(row){
   }
 }
 async function refreshDetail(row){
+  if(row.state==="other_counsel")return;
   const previous=state.detailRequests.get(row.id)||0;
   if(Date.now()-previous<60000)return;
   state.detailRequests.set(row.id,Date.now());
@@ -349,6 +357,7 @@ $("representative-form").addEventListener("submit", async event => {
     const scope = name ? await chooseRepresentativeScope(name) : "one";
     if (scope === "cancel") return;
     await api(`/cases/${id}/representative`, {name, apply_all: scope === "all"});
+    if (scope === "all") $("default-lawyer-name").value = name;
     if (id === state.selected) {
       if (scope === "all") nameInput.value = "";
       $("representative-status").textContent = scope === "all"
@@ -360,6 +369,26 @@ $("representative-form").addEventListener("submit", async event => {
     if (id === state.selected) $("representative-status").textContent = error.message;
   } finally {
     button.disabled = false;
+  }
+});
+$("default-lawyer-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = $("default-lawyer-name");
+  const status = $("default-lawyer-status");
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  input.readOnly = true;
+  status.textContent = "";
+  try {
+    const result = await api("/settings/lawyer", {name: input.value.trim()});
+    input.value = result.lawyer_name;
+    status.textContent = "기본 변호사 이름을 저장했습니다.";
+    void reload().catch(error => notice(error.message, true));
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+    input.readOnly = false;
   }
 });
 $("build-version").addEventListener("click", () => $("changelog").showModal());
@@ -378,6 +407,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     state.csrf = config.csrf_token;
     setCalendarConfigured(config.calendar_configured);
     $("diagnostics-card").hidden = !config.diagnostics_available;
+    $("default-lawyer-card").hidden = typeof config.lawyer_name !== "string";
+    $("default-lawyer-name").value = config.lawyer_name ?? "";
     const version = $("build-version");
     if (config.build?.version) {
       version.textContent = `v${config.build.version}`;

@@ -1,5 +1,5 @@
 use super::{compact, rows, side};
-use crate::court::plain;
+use crate::court::{name_matches_mask, plain};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,6 +65,115 @@ fn record_number(label: &str) -> &str {
         .find(|ch: char| !ch.is_ascii_digit())
         .unwrap_or(remainder.len());
     &remainder[..end]
+}
+
+pub fn party_attorneys(
+    data: &Value,
+    lookup_party: &str,
+    lookup_role: &str,
+    criminal: bool,
+) -> Option<BTreeSet<String>> {
+    let (parties, attorneys, role_column, name_column) = if criminal {
+        (
+            "dlt_acsCttLst",
+            "dlt_atrnyCttLst",
+            "atrnyDvsNm",
+            "atrnyFullNm",
+        )
+    } else {
+        ("dlt_btprtCttLst", "dlt_agntCttLst", "agntDvsNm", "agntNm")
+    };
+    let party_key = compact(lookup_party);
+    let roster: Vec<_> = rows(&data[parties])
+        .map(|row| {
+            let role = plain(&row["btprtDvsNm"]);
+            let role = if criminal && role.is_empty() {
+                "피고인".into()
+            } else {
+                role
+            };
+            let names = ["acsdFullNm", "btprtNmOrg", "btprtNm", "acsNm"]
+                .map(|key| compact(&plain(&row[key])));
+            (role, names)
+        })
+        .collect();
+    let exact: Vec<_> = roster
+        .iter()
+        .filter(|(_, names)| names.contains(&party_key))
+        .collect();
+    let matching = if exact.is_empty() {
+        roster
+            .iter()
+            .filter(|(_, names)| names.iter().any(|name| name_matches_mask(name, &party_key)))
+            .collect::<Vec<_>>()
+    } else {
+        exact
+    };
+    let role = match matching.as_slice() {
+        [(role, _)] => role,
+        [] if criminal && roster.is_empty() && side(lookup_role) == "피고인" => lookup_role,
+        _ => return None,
+    };
+    let own = side(role);
+    if own.is_empty() || party_key.is_empty() {
+        return None;
+    }
+    let count_on_side = roster
+        .iter()
+        .filter(|(label, _)| side(label) == own)
+        .count();
+    let mut confirmed = BTreeSet::new();
+    for row in rows(&data[attorneys]) {
+        let label = plain(&row[role_column]);
+        let agent_side = side(&label);
+        if agent_side.is_empty() && !(criminal && label.contains("변호인") && count_on_side <= 1)
+        {
+            return None;
+        }
+        if !agent_side.is_empty() && agent_side != own {
+            continue;
+        }
+        let ordinal = record_number(&label);
+        if count_on_side > 1 && (ordinal.is_empty() || record_number(role).is_empty()) {
+            return None;
+        }
+        if !ordinal.is_empty() && ordinal != record_number(role) {
+            continue;
+        }
+        let display = plain(&row[name_column]);
+        let (_, attorneys) = attorney_display(&display);
+        let mut candidates = names(attorneys).peekable();
+        candidates.peek()?;
+        for candidate in candidates {
+            if !(2..=6).contains(&candidate.chars().count())
+                || !candidate.chars().all(|c| ('가'..='힣').contains(&c))
+                || [
+                    "없음",
+                    "미정",
+                    "미선임",
+                    "미지정",
+                    "사임",
+                    "해임",
+                    "취소",
+                    "변호",
+                ]
+                .iter()
+                .any(|word| candidate.contains(word))
+            {
+                return None;
+            }
+            confirmed.insert(candidate);
+        }
+    }
+    (!confirmed.is_empty()).then_some(confirmed)
+}
+
+pub(crate) fn different_party_attorney(
+    names: &Option<BTreeSet<String>>,
+    default_name: &str,
+) -> bool {
+    let key = compact(default_name);
+    !key.is_empty() && names.as_ref().is_some_and(|names| !names.contains(&key))
 }
 
 pub fn identify(
@@ -184,5 +293,37 @@ mod tests {
             {"agntDvsNm":"피고 소송대리인","agntNm":"김가상"}
         ]});
         assert!(identify(&both, "김가상", "가상원고", "원고", false).is_none());
+    }
+
+    #[test]
+    fn only_named_counsel_for_the_same_party_can_end_tracking() {
+        let mut data = json!({
+            "dlt_btprtCttLst":[
+                {"btprtDvsNm":"항고인","btprtNm":"상대방"},
+                {"btprtDvsNm":"피항고인1","btprtNm":"김○○"},
+                {"btprtDvsNm":"피항고인2","btprtNm":"김○○"}
+            ],
+            "dlt_agntCttLst":[{"agntDvsNm":"항고인 소송대리인","agntNm":"이가상"},
+                {"agntDvsNm":"피항고인1 소송대리인","agntNm":"박가상"}]
+        });
+        let check = |data: &Value| party_attorneys(data, "김의뢰", "피항고인1", false);
+        assert_eq!(check(&data), None);
+        data["dlt_btprtCttLst"][1]["btprtNmOrg"] = json!("김의뢰");
+        assert!(different_party_attorney(&check(&data), "김가상"));
+        data["dlt_agntCttLst"][1]["agntNm"] = json!("법무법인 예시 (담당변호사: 박가상, 김가상)");
+        assert!(!different_party_attorney(&check(&data), "김 가상"));
+        data["dlt_agntCttLst"][1]["agntNm"] = json!("법무법인 예시");
+        assert_eq!(check(&data), None);
+        data["dlt_agntCttLst"][1]["agntNm"] = json!("박○○");
+        assert_eq!(check(&data), None);
+        data["dlt_agntCttLst"].as_array_mut().unwrap().pop();
+        assert_eq!(check(&data), None);
+
+        let criminal = json!({"dlt_acsCttLst":[{"acsdFullNm":"김의뢰"}],
+            "dlt_atrnyCttLst":[{"atrnyDvsNm":"국선변호인","atrnyFullNm":"박가상"}]});
+        assert!(different_party_attorney(
+            &party_attorneys(&criminal, "김의뢰", "피고인", true),
+            "김가상"
+        ));
     }
 }

@@ -272,8 +272,8 @@ class MonitorApp(tk.Tk):
     def _show_changelog(self):
         messagebox.showinfo(
             f"v{VERSION} 변경 내역",
-            "NAS 웹 버전에 변호사 실명 등록, 법무법인 담당변호사 확인, "
-            "사건별·전체 사건 적용 기능이 추가되었습니다.",
+            "NAS 웹 버전에서 스마트폰 이름 입력란을 줄이고, 설정에서 기본 변호사 이름을 변경할 수 있게 했습니다.\n"
+            "NAS에서 항소심·항고심·상고심·재항고심을 자동 등록하고, 해당 당사자의 다른 대리인이 확인되면 조회를 종료합니다.",
             parent=self,
         )
 
