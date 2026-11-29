@@ -139,6 +139,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/cases", get(cases).post(add))
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
+        .route("/api/cases/refresh-all", post(bulk_refresh))
         .route("/api/cases/{id}/refresh", post(refresh))
         .route("/api/cases/{id}/detail-refresh", post(detail_refresh))
         .route("/api/cases/{id}/representative", post(case_representative))
@@ -541,6 +542,12 @@ async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> Reply<J
         return Err(missing());
     }
     Ok(Json(json!({"queued":true})))
+}
+
+async fn bulk_refresh(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
+    Ok(Json(json!(
+        blocking(move || app.store.bulk_refresh()).await?
+    )))
 }
 
 async fn detail_refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> Reply<Json<Value>> {

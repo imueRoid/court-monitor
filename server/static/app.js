@@ -9,6 +9,9 @@ const finishedTab = $("finished-tab");
 let activeDashboardTab;
 let searchTimer;
 let caseReload;
+let bulkRefresh;
+let startingBulkRefresh = false;
+let bulkRefreshError = "";
 
 function setCalendarConfigured(configured) {
   state.calendarConfigured = configured;
@@ -291,6 +294,52 @@ function reload() {
   });
 }
 
+function renderBulkRefresh(status) {
+  const justFinished = bulkRefresh?.pending > 0 && status?.pending === 0;
+  bulkRefresh = status;
+  let message = "";
+  if (status?.total) {
+    message = [
+      `전체 ${status.total}건`,
+      status.pending ? `확인 대기·진행 ${status.pending}건` : "일괄 확인 완료",
+      `확인 완료 ${status.checked}건`,
+      status.partial ? `일부 조회 ${status.partial}건` : "",
+      status.failed ? `조회 실패 ${status.failed}건` : "",
+      status.skipped ? `건너뜀 ${status.skipped}건` : "",
+    ].filter(Boolean).join(" · ");
+  }
+  if (startingBulkRefresh && !status?.pending) message = "법원 조회를 요청하는 중입니다.";
+  if (bulkRefreshError && !status?.pending) message = bulkRefreshError;
+  for (const control of document.querySelectorAll("[data-bulk-refresh]")) {
+    control.hidden = !status;
+    control.disabled = startingBulkRefresh || status?.pending > 0;
+  }
+  for (const output of document.querySelectorAll("[data-bulk-status]")) {
+    if (output.textContent !== message) output.textContent = message;
+    output.hidden = !message;
+  }
+  if (justFinished && activeDashboardTab === workspaceTab) void reloadWorkspace();
+}
+
+for (const control of document.querySelectorAll("[data-bulk-refresh]")) {
+  control.addEventListener("click", async () => {
+    startingBulkRefresh = true;
+    bulkRefreshError = "";
+    renderBulkRefresh(bulkRefresh);
+    try {
+      const result = await api("/cases/refresh-all", {}, AbortSignal.timeout(30_000));
+      if (!result.total) bulkRefreshError = "다시 확인할 추적 사건이 없습니다.";
+      renderBulkRefresh(result);
+      await reload();
+    } catch (error) {
+      bulkRefreshError = error.message;
+    } finally {
+      startingBulkRefresh = false;
+      renderBulkRefresh(bulkRefresh);
+    }
+  });
+}
+
 async function pollCases() {
   try {
     if (!caseReload) await reload();
@@ -315,6 +364,7 @@ async function fetchCases(){
     throw error;
   }
   if(request!==state.request)return;
+  renderBulkRefresh(data.bulk_refresh);
   Object.assign(state,{scopeLoading:false,scopeTotal:data.scope_total,cases:data.cases,page:data.page,pages:data.pages,total:data.total,metrics:data.metrics});
   renderCases();
   $("logs").replaceChildren();

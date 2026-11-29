@@ -14,8 +14,7 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>민사 사건의 대리인과 형사 사건의 변호인 명단을 확인합니다. 해당 당사자의 선임 변호사가 기본 변호사와 다르면 자동 조회를 종료합니다.</li>
-      <li>종료된 사건에서 지금 확인을 누르면 최신 진행 내역을 조회하고 새로 확인한 기록을 표시합니다.</li>
+      <li>추적 사건 모두 확인으로 자동 추적 중인 사건을 순서대로 조회하고 결과를 확인할 수 있습니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
@@ -60,8 +59,12 @@
             <button id="ongoing-tab" type="button" role="tab" aria-selected="true" aria-controls="ongoing-panel">진행 중인 사건</button>
             <button id="finished-tab" type="button" role="tab" aria-selected="false" aria-controls="finished-panel" tabindex="-1">종료된 사건</button>
           </div>
-          <button id="reload" type="button" class="secondary">목록 새로고침</button>
+          <div class="case-refresh-actions">
+            <button type="button" class="secondary" data-bulk-refresh hidden>추적 사건 모두 확인</button>
+            <button id="reload" type="button" class="secondary">목록 새로고침</button>
+          </div>
         </div>
+        <p class="hint" data-bulk-status role="status" hidden></p>
         <div id="ongoing-panel" role="tabpanel" aria-labelledby="ongoing-tab" tabindex="0">
           <div id="case-list" aria-busy="true">
             <form id="search-form" class="case-filters" role="search"><label class="case-search">사건 검색<input id="case-search" type="search" placeholder="당사자명, 사건번호, 법원명, 판결 내용 등" maxlength="200" autocomplete="off"></label><button type="submit" class="secondary">검색</button><label>페이지당 표시<select id="page-size"><option value="10">10건</option><option value="20">20건</option><option value="50">50건</option></select></label></form>
@@ -108,8 +111,12 @@
             <button type="button" id="conflicts-tab" role="tab" aria-selected="false" aria-controls="conflicts-panel" tabindex="-1">기일 충돌</button>
             <button type="button" id="issues-tab" role="tab" aria-selected="false" aria-controls="issues-panel" tabindex="-1">오류·반영 대기</button>
           </div>
-          <button type="button" id="reload-workspace" class="secondary">새로고침</button>
+          <div class="case-refresh-actions">
+            <button type="button" class="secondary" data-bulk-refresh hidden>추적 사건 모두 확인</button>
+            <button type="button" id="reload-workspace" class="secondary">새로고침</button>
+          </div>
         </div>
+        <p class="hint" data-bulk-status role="status" hidden></p>
         <p id="workspace-status" class="hint" role="status"></p>
         <section id="changes-panel" role="tabpanel" aria-labelledby="changes-tab" tabindex="0">
           <div class="workspace-controls"><label for="change-filter">변경 유형</label>

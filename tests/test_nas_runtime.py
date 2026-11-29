@@ -145,6 +145,13 @@ class NativeNasTests(unittest.TestCase):
                     "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
                     "token_uri": "https://oauth2.googleapis.com/token"})
                 headers = {"X-CSRF-Token": bootstrap["csrf_token"], "Origin": base}
+                refresh_all_url = base + "/api/cases/refresh-all"
+                self.assertEqual(requests.post(refresh_all_url, json={}, timeout=2).status_code, 401)
+                self.assertEqual(session.post(refresh_all_url, json={}, timeout=2).status_code, 403)
+                bulk = session.post(refresh_all_url, headers=headers, json={}, timeout=2)
+                self.assertEqual(bulk.status_code, 200)
+                self.assertEqual(bulk.json()["total"], 0)
+                self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["bulk_refresh"], bulk.json())
                 self.assertTrue(bootstrap["case_workspace"])
                 self.assertEqual(session.get(base + "/api/workspace", timeout=2).json()["gap_minutes"], 60)
                 gap_url = base + "/api/settings/hearing-gap"
