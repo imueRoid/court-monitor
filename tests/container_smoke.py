@@ -82,7 +82,9 @@ def main():
         assert 'href="/terms"' in home.text and 'href="/privacy"' in terms.text
         assert session.get(base + "/api/cases", timeout=5).status_code == 401
         assert "처음 설정" in session.get(base + "/login", timeout=5).text
-        assert session.post(base + "/api/setup", json={"password": password}, timeout=10).ok
+        assert session.post(base + "/api/setup", json={"password": password}, timeout=5).status_code == 422
+        setup = {"password": password, "lawyer_name": "가상변호사"}
+        assert session.post(base + "/api/setup", json=setup, timeout=10).ok
         bootstrap = session.get(base + "/api/bootstrap", timeout=5).json()
         assert bootstrap["build"]["version"] == expected
         assert session.post(base + "/api/logout", json={}, headers={"X-CSRF-Token":bootstrap["csrf_token"]}, timeout=5).ok
