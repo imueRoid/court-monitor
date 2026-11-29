@@ -1,7 +1,12 @@
 use crate::{
     config::Settings,
     court::category,
-    domain::{at_hour, event_payload, local, schedule, stamp, tomorrow, Hearing, Observation},
+    domain::{
+        at_hour, calendar_description,
+        docket::{judgment_deadline, JudgmentDeadline},
+        event_payload, local, next_regular_check, regular_check_due, reserve_regular_checks,
+        schedule, stamp, tomorrow, Hearing, Observation,
+    },
 };
 use anyhow::{anyhow, Result};
 use chrono::Timelike;
@@ -31,6 +36,8 @@ pub struct CaseInput {
     pub court: String,
     pub case_number: String,
     pub party: String,
+    #[serde(default)]
+    pub representative: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -127,6 +134,10 @@ impl Store {
             if !has_column {
                 db.execute("ALTER TABLE cases ADD COLUMN detail_refresh_at REAL NOT NULL DEFAULT 0", [])?;
             }
+            let has_representative = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='representative')", [], |r| r.get::<_, bool>(0))?;
+            if !has_representative {
+                db.execute("ALTER TABLE cases ADD COLUMN representative TEXT NOT NULL DEFAULT ''", [])?;
+            }
             Ok(())
         })?;
         Ok(this)
@@ -169,10 +180,16 @@ impl Store {
             for case in cases {
                 let values = params![case.court, case.case_number, case.party];
                 let existing = db.query_row("SELECT id FROM cases WHERE court=?1 AND case_number=?2 AND party=?3", values, |r| r.get(0)).optional()?;
-                let id = if let Some(id) = existing { id } else {
+                let id = if let Some(id) = existing {
+                    if let Some(name) = &case.representative {
+                        db.execute("UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND representative!=?1",
+                            params![name, at, id])?;
+                    }
+                    id
+                } else {
                     let id = hex::encode(random::<16>()?);
-                    db.execute("INSERT INTO cases (id,court,case_number,party,next_check,created) VALUES (?1,?2,?3,?4,?5,?5)",
-                        params![id,case.court,case.case_number,case.party,at])?;
+                    db.execute("INSERT INTO cases (id,court,case_number,party,next_check,created,representative) VALUES (?1,?2,?3,?4,?5,?5,?6)",
+                        params![id,case.court,case.case_number,case.party,at,case.representative.as_deref().unwrap_or_default()])?;
                     id
                 };
                 ids.push(id);
@@ -198,6 +215,15 @@ impl Store {
             Ok(db.execute(
                 "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
                 params![now(), id],
+            )? != 0)
+        })
+    }
+
+    pub fn set_representative(&self, id: &str, name: &str) -> Result<bool> {
+        self.write(|db| {
+            Ok(db.execute(
+                "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3",
+                params![name, now(), id],
             )? != 0)
         })
     }
@@ -297,8 +323,8 @@ impl Store {
             format!("WHERE {}", predicates.join(" AND "))
         };
         let (total, finished, monitoring, waiting): (i64, i64, i64, i64) = db.query_row(
-            "WITH status AS MATERIALIZED (SELECT active,state,case_finished(snapshot) AS finished FROM cases)
-            SELECT COUNT(*),COALESCE(SUM(finished),0),COALESCE(SUM(active=1 AND NOT finished),0),
+            "WITH status AS MATERIALIZED (SELECT active,state,next_check,case_finished(snapshot) AS finished FROM cases)
+            SELECT COUNT(*),COALESCE(SUM(finished),0),COALESCE(SUM(active=1 AND (NOT finished OR next_check IS NOT NULL)),0),
             COALESCE(SUM(active=1 AND NOT finished AND state='awaiting_order'),0) FROM status",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -339,7 +365,7 @@ impl Store {
                 &observed.case_category
             };
             cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
-                "party":row.get::<_,String>("party")?,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
+                "party":row.get::<_,String>("party")?,"representative":row.get::<_,String>("representative")?,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
                 "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
@@ -362,12 +388,13 @@ impl Store {
 
     pub fn export(&self) -> Result<Value> {
         let db = self.connection()?;
-        let mut stmt = db.prepare("SELECT court,case_number,party,snapshot,last_checked FROM cases ORDER BY created DESC,id DESC")?;
+        let mut stmt = db.prepare("SELECT court,case_number,party,snapshot,last_checked,representative FROM cases ORDER BY created DESC,id DESC")?;
         let mut rows = stmt.query([])?;
         let mut cases = Vec::new();
         while let Some(row) = rows.next()? {
             let observed = Observation::read(&row.get::<_, String>(3)?)?;
-            cases.push(json!({"query":{"court":row.get::<_,String>(0)?,"case_number":row.get::<_,String>(1)?,"party":row.get::<_,String>(2)?},
+            cases.push(json!({"query":{"court":row.get::<_,String>(0)?,"case_number":row.get::<_,String>(1)?,"party":row.get::<_,String>(2)?,
+                "representative":row.get::<_,String>(5)?},
                 "summary":observed.summary,"last_checked":row.get::<_,Option<f64>>(4)?}));
         }
         Ok(json!({"exported_at":now(),"cases":cases}))
@@ -418,21 +445,47 @@ impl Store {
         })
     }
 
+    pub fn initialize_regular_polling(&self, at: f64, settings: &Settings) -> Result<()> {
+        self.write(|db| {
+            if meta::<bool>(db, "regular_case_polling_initialized")?.unwrap_or(false) {
+                return Ok(());
+            }
+            let regular = stamp(next_regular_check(local(at, settings.timezone)));
+            let mut unfinished = Vec::new();
+            {
+                let mut stmt = db.prepare("SELECT id,snapshot FROM cases WHERE active AND state='done' AND next_check IS NULL")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let Ok(observed) = Observation::read(&row.get::<_,String>(1)?) else { continue; };
+                    if !observed.finalized() {
+                        unfinished.push(row.get::<_,String>(0)?);
+                    }
+                }
+            }
+            for id in unfinished {
+                db.execute("UPDATE cases SET next_check=?1 WHERE id=?2", params![at,id])?;
+            }
+            db.execute("UPDATE cases SET next_check=?1 WHERE active AND state!='done' AND next_check>?1", [regular])?;
+            set_meta(db, "regular_case_polling_initialized", true)
+        })
+    }
+
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
-            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count
+            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check
                 FROM cases WHERE (active OR manual) AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
             let today = moment.date_naive().to_string();
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
-                if r.get::<_,String>(4)? == "awaiting_order" && !r.get::<_,bool>(5)? {
+                if r.get::<_,String>(4)? == "awaiting_order" && !r.get::<_,bool>(5)?
+                    && !regular_check_due(r.get::<_,f64>(8)?) {
                     let capped = r.get::<_,String>(6)? == today && r.get::<_,u32>(7)? >= s.verdict_checks_per_day;
                     if capped || moment.hour() < s.watch_start_hour || moment.hour() >= s.watch_end_hour {
                         let due = if !capped && moment.hour()<s.watch_start_hour { at_hour(moment,s.watch_start_hour) }
                             else { tomorrow(moment,s.watch_start_hour) };
-                        db.execute("UPDATE cases SET next_check=?1 WHERE id=?2",params![stamp(due),id])?;
+                        db.execute("UPDATE cases SET next_check=?1 WHERE id=?2",params![stamp(due.min(next_regular_check(moment))),id])?;
                         continue;
                     }
                 }
@@ -446,19 +499,36 @@ impl Store {
 
     pub fn complete(&self, job: &CaseJob, mut o: Observation, at: f64, s: &Settings) -> Result<()> {
         self.write(|db| {
-            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
-                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
-            let Some((manual,day,count,count_day,snapshot)) = row else { return Ok(()); };
-            o.retain_judgment(&Observation::read(&snapshot)?);
+            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative FROM cases WHERE id=?1 AND lease_token=?2",
+                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+            let Some((manual,day,count,count_day,snapshot,representative)) = row else { return Ok(()); };
+            let previous = Observation::read(&snapshot)?;
+            o.retain_judgment(&previous);
+            o.opponent_filings.extend(previous.opponent_filings);
             let moment = local(at,s.timezone);
             let plan = schedule(s,moment,&o,&day,count,&count_day);
-            let due = if manual {Some(at)} else {plan.next};
+            let today = local(at, chrono_tz::Asia::Seoul).date_naive();
+            let deadline = judgment_deadline(&o, &job.number, &representative, today);
+            o.awaiting_judgment_service = matches!(deadline, JudgmentDeadline::WaitingForService)
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE case_id=?1 AND signature='reminder|file-appeal')",
+                    [&job.id], |row| row.get::<_,bool>(0),
+                )?;
+            let due = if manual { Some(at) } else { plan.next };
             db.execute("UPDATE cases SET state=?1,snapshot=?2,last_checked=?3,next_check=?4,last_error='',failures=0,
                 verdict_day=?5,verdict_count=?6,verdict_count_day=?7,lease_until=0,lease_token='' WHERE id=?8",
                 params![plan.state,serde_json::to_string(&o)?,at,due,plan.verdict_day,plan.count,plan.count_day,job.id])?;
             let signatures: BTreeSet<_> = o.hearings.iter().map(Hearing::signature).collect();
             for hearing in o.calendar_hearings(moment) {
                 observe_event(db, job, hearing, &o, &signatures, moment)?;
+            }
+            if let Some(docket) = o.docket.as_ref().filter(|_| o.warnings.is_empty()) {
+                for reminder in docket.reminders(&job.number, &o.case_category, &representative, today) {
+                    observe_reminder(db, job, reminder, at)?;
+                }
+            }
+            if let JudgmentDeadline::Scheduled(reminder) = deadline {
+                observe_reminder(db, job, reminder, at)?;
             }
             let mut stmt = db.prepare("SELECT * FROM events WHERE case_id=?1")?;
             let events = stmt.query_map([&job.id], event_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -481,22 +551,23 @@ impl Store {
 
     pub fn fail_case(&self, job: &CaseJob, message: &str, at: f64, s: &Settings) -> Result<()> {
         self.write(|db| {
-            let row = db.query_row("SELECT failures,manual,state,verdict_count,verdict_count_day FROM cases WHERE id=?1 AND lease_token=?2",
-                params![job.id,job.lease], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,String>(4)?))).optional()?;
-            let Some((failures,manual,state,mut count,mut count_day)) = row else {return Ok(());};
+            let row = db.query_row("SELECT failures,manual,state,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
+                params![job.id,job.lease], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+            let Some((failures,manual,state,mut count,mut count_day,snapshot)) = row else {return Ok(());};
             let mut due = if manual {at} else {at + f64::from((900 * 2u32.pow(failures.min(6))).min(21600))};
+            let moment = local(at,s.timezone);
+            let regular = stamp(next_regular_check(moment));
             if state=="awaiting_order" {
-                let moment = local(at,s.timezone);
                 let today = moment.date_naive().to_string();
                 count = if today==count_day { count.saturating_add(1) } else { 1 };
                 count_day = today;
                 let due_local = local(due,s.timezone);
-                if !manual && (count>=s.verdict_checks_per_day || due_local.hour()>=s.watch_end_hour || due_local.date_naive()>moment.date_naive()) {
-                    due = stamp(tomorrow(moment,s.watch_start_hour));
+                if !manual && (reserve_regular_checks(moment, count, s.verdict_checks_per_day) || due_local.hour()>=s.watch_end_hour || due_local.date_naive()>moment.date_naive()) {
+                    due = regular;
                 }
             }
             let message: String = message.chars().take(1000).collect();
-            let due = (manual || state != "done").then_some(due);
+            let due = (manual || state != "done" || !Observation::read(&snapshot)?.finalized()).then_some(due.min(regular));
             db.execute("UPDATE cases SET last_error=?1,failures=?2,next_check=?3,verdict_count=?4,verdict_count_day=?5,
                 lease_until=0,lease_token='' WHERE id=?6", params![message,failures.saturating_add(1),due,count,count_day,job.id])?;
             log(db,&job.id,at,"error",&message)
@@ -580,7 +651,7 @@ fn observe_event(
             db.prepare("SELECT * FROM events WHERE case_id=?1 AND start_ts>?2 ORDER BY start_ts")?;
         for e in stmt.query_map(params![case.id, at], event_row)? {
             let event = e?;
-            if !actual.contains(&event.signature) {
+            if !event.signature.starts_with("reminder|") && !actual.contains(&event.signature) {
                 existing = Some(event);
                 break;
             }
@@ -608,13 +679,81 @@ fn observe_event(
     ) else {
         return Ok(());
     };
-    let Some(start) = hearing.moment(moment.timezone()) else {
+    write_event(
+        db,
+        case,
+        &hearing,
+        moment.timezone(),
+        &hearing.signature(),
+        payload,
+        existing,
+        at,
+    )
+}
+
+fn observe_reminder(
+    db: &Connection,
+    case: &CaseJob,
+    reminder: crate::domain::docket::Reminder,
+    at: f64,
+) -> Result<()> {
+    let hearing = Hearing {
+        day: reminder.date.to_string(),
+        kind: reminder.kind.into(),
+        clock: "08:00".into(),
+        ..Default::default()
+    };
+    let zone = chrono_tz::Asia::Seoul;
+    let Some(mut payload) = event_payload(
+        &case.id,
+        &case.court,
+        &case.number,
+        &case.party,
+        &hearing,
+        &Observation::default(),
+        zone,
+    ) else {
+        return Ok(());
+    };
+    let description = payload["description"].as_str().unwrap_or_default();
+    let basis = calendar_description(&reminder.basis.lines().map(String::from).collect::<Vec<_>>());
+    payload["description"] = json!(format!("{description}<br><br>{basis}"));
+    payload["location"] = json!("");
+    let existing = db
+        .query_row(
+            "SELECT * FROM events WHERE case_id=?1 AND signature=?2",
+            params![case.id, reminder.signature],
+            event_row,
+        )
+        .optional()?;
+    write_event(
+        db,
+        case,
+        &hearing,
+        zone,
+        &reminder.signature,
+        payload,
+        existing,
+        at,
+    )
+}
+
+fn write_event(
+    db: &Connection,
+    case: &CaseJob,
+    hearing: &Hearing,
+    zone: Tz,
+    signature: &str,
+    payload: Value,
+    existing: Option<Event>,
+    at: f64,
+) -> Result<()> {
+    let Some(start) = hearing.moment(zone) else {
         return Ok(());
     };
     let text = serde_json::to_string(&payload)?;
     let digest = hash(&text);
-    let signature = hearing.signature();
-    let hearing = serde_json::to_string(&hearing)?;
+    let hearing = serde_json::to_string(hearing)?;
     if let Some(event) = existing {
         if event.hash != digest || event.signature != signature {
             db.execute("UPDATE events SET signature=?1,hearing=?2,start_ts=?3,payload=?4,payload_hash=?5,next_sync=?6,last_error='',failures=0 WHERE id=?7",
@@ -665,6 +804,175 @@ fn append_text(value: &Value, text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_cases_keep_four_daily_checks_until_the_court_confirms_finality() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at = |time: &str| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-11-29T{time}:00+09:00"))
+                .unwrap()
+                .timestamp() as f64
+        };
+        let id = store
+            .import(&[CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026가단1".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            }])?
+            .remove(0);
+        let mut observed = Observation {
+            summary: [
+                ("판결 주문".into(), "원고일부승".into()),
+                ("선고일자".into(), "2026.11.25".into()),
+            ]
+            .into(),
+            ..Observation::default()
+        };
+        store.write(|db| {
+            db.execute(
+                "UPDATE cases SET state='done',snapshot=?1,next_check=NULL WHERE id=?2",
+                params![serde_json::to_string(&observed)?, id],
+            )?;
+            Ok(())
+        })?;
+        store.initialize_regular_polling(at("09:00"), &settings)?;
+        let check = |time: &str, observation: Observation| -> Result<()> {
+            let moment = at(time);
+            let job = store
+                .claim_case(moment, &settings)?
+                .expect("scheduled court check");
+            store.complete(&job, observation, moment, &settings)
+        };
+        check("09:00", observed.clone())?;
+        assert!(store.claim_case(at("10:59"), &settings)?.is_none());
+        let general = json!({"dlt_btprtCttLst":[{"btprtDvsNm":"원고",
+            "btprtNm":"가상당사자","adjdocRchYmd":"20261128"}]});
+        observed.docket = Some(
+            crate::domain::docket::Docket::observe(&general, None, "가상당사자", "원고", "민사").0,
+        );
+        check("11:00", observed.clone())?;
+        let events = store.events(&id)?;
+        let appeal = events
+            .iter()
+            .find(|event| event["signature"] == "reminder|file-appeal")
+            .unwrap();
+        let payload: Value = serde_json::from_str(appeal["payload"].as_str().unwrap())?;
+        assert_eq!(payload["start"]["dateTime"], "2026-12-14T08:00:00+09:00");
+        check("14:00", observed.clone())?;
+        observed
+            .summary
+            .insert("확정 여부".into(), "확정됨 (2026.11.29)".into());
+        check("17:00", observed)?;
+        let page = store.page("", 1, 10, CaseScope::Finished, settings.timezone, false)?;
+        assert!(page["cases"][0]["next_check"].is_null());
+        assert_eq!(
+            store
+                .events(&id)?
+                .iter()
+                .filter(|event| event["signature"] == "reminder|file-appeal")
+                .count(),
+            1
+        );
+        assert!(store.claim_case(at("20:00"), &settings)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_follow_ups_keep_reminders_separate_from_rescheduled_hearings() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at =
+            chrono::DateTime::parse_from_rfc3339("2026-11-29T09:00:00+09:00")?.timestamp() as f64;
+        let id = store
+            .import(&[CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026나1".into(),
+                party: "가상당사자".into(),
+                representative: Some("김가상".into()),
+            }])?
+            .remove(0);
+        assert_eq!(
+            store.export()?["cases"][0]["query"]["representative"],
+            "김가상"
+        );
+        let general = json!({"dlt_aplntCttLst":[{"btprtDvsNm":"원고"}]});
+        let progress = json!({"dlt_csProgCtt":[
+            {"progYmd":"20261109","progCtt":"원고 소송대리인 김가상에게 항소기록접수통지서 송달","progRslt":"2026.11.10 도달"},
+            {"progYmd":"20261125","progCtt":"원고 소송대리인 김가상에게 보정명령 송달","progRslt":"2026.11.28 도달"},
+            {"progYmd":"20261127","progCtt":"피고 준비서면 제출"}
+        ]});
+        let (docket, filing_dates) = crate::domain::docket::Docket::observe(
+            &general,
+            Some(&progress),
+            "가상당사자",
+            "원고",
+            "민사",
+        );
+        let observed = |upcoming: &str, filings: BTreeSet<String>| Observation {
+            case_category: "민사".into(),
+            docket: Some(docket.clone()),
+            opponent_filings: filings,
+            hearings: ["2026-11-20", upcoming]
+                .into_iter()
+                .map(|day| Hearing {
+                    day: day.into(),
+                    clock: "14:00".into(),
+                    kind: "변론".into(),
+                    ..Hearing::default()
+                })
+                .collect(),
+            ..Observation::default()
+        };
+        let complete = |at, observed| -> Result<()> {
+            store.write(|db| {
+                db.execute("UPDATE cases SET next_check=0 WHERE id=?1", [&id])?;
+                Ok(())
+            })?;
+            let job = store.claim_case(at, &settings)?.expect("queued case");
+            store.complete(&job, observed, at, &settings)
+        };
+        let read = |signature: &str| -> Result<(Value, Value)> {
+            let event = store
+                .events(&id)?
+                .into_iter()
+                .find(|row| {
+                    row["signature"]
+                        .as_str()
+                        .is_some_and(|value| value.starts_with(signature))
+                })
+                .expect("calendar event");
+            let payload = serde_json::from_str(event["payload"].as_str().unwrap())?;
+            Ok((event["id"].clone(), payload))
+        };
+
+        complete(at, observed("2026-12-09", filing_dates))?;
+        assert_eq!(store.events(&id)?.len(), 3);
+        let (correction, payload) = read("reminder|correction")?;
+        assert_eq!(payload["start"]["dateTime"], "2026-12-05T08:00:00+09:00");
+        let (appeal, payload) = read("reminder|appeal")?;
+        assert_eq!(payload["start"]["dateTime"], "2026-12-21T08:00:00+09:00");
+        let (hearing, payload) = read("2026-12-09|변론")?;
+        assert!(payload["description"]
+            .as_str()
+            .unwrap()
+            .contains("상대측 준비서면 제출됨"));
+
+        complete(at + 60.0, observed("2026-12-10", BTreeSet::new()))?;
+        assert_eq!(store.events(&id)?.len(), 3);
+        assert_eq!(read("reminder|correction")?.0, correction);
+        assert_eq!(read("reminder|appeal")?.0, appeal);
+        let (moved, payload) = read("2026-12-10|변론")?;
+        assert_eq!(moved, hearing);
+        assert!(payload["description"]
+            .as_str()
+            .unwrap()
+            .contains("상대측 준비서면 제출됨"));
+        Ok(())
+    }
     use crate::domain::UNKNOWN;
 
     #[test]
@@ -679,6 +987,7 @@ mod tests {
                     court: "가상법원".into(),
                     case_number: format!("2024가단{n}"),
                     party: "가상당사자".into(),
+                    representative: None,
                 })
                 .collect::<Vec<_>>(),
         )?;
@@ -750,6 +1059,7 @@ mod tests {
                     court: "가상법원".into(),
                     case_number: format!("2024가단{number}"),
                     party: "가상당사자".into(),
+                    representative: None,
                 })
                 .collect::<Vec<_>>(),
         )?;
@@ -803,6 +1113,7 @@ mod tests {
             court: "가상법원".into(),
             case_number: "2024가단10".into(),
             party: "가상당사자".into(),
+            representative: None,
         }])?;
         let id = &ids[0];
         let at = now();

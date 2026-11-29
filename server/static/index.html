@@ -8,8 +8,23 @@
   <script src="/static/google.js" defer></script>
 </head>
 <body>
-  <header><div><span class="eyebrow">COURT MONITOR</span><h1>사건 일정 관리 <small id="build-version" class="title-version" hidden></small></h1><p>기일을 확인하고, 전용 캘린더에 최신 결과를 반영합니다.</p></div>
+  <header><div><span class="eyebrow">COURT MONITOR</span><h1>사건 일정 관리 <button type="button" id="build-version" class="title-version" aria-haspopup="dialog" aria-controls="changelog" hidden></button></h1><p>기일을 확인하고, 전용 캘린더에 최신 결과를 반영합니다.</p></div>
     <div class="header-actions"><a href="https://calendar.google.com/" target="_blank" rel="noreferrer">Google Calendar 열기 ↗</a><button id="logout" class="secondary">로그아웃</button></div></header>
+  <dialog id="changelog" aria-labelledby="changelog-title">
+    <h2 id="changelog-title">변경 내역</h2>
+    <ul>
+      <li>내 대리인·변호인에게 도달한 보정명령과 보정권고의 제출 알림을 추가했습니다.</li>
+      <li>지난 기일부터 새 기일 전까지 상대측 서류가 접수되면 기일 메모에 표시합니다.</li>
+      <li>민사·형사 항소이유서 제출마감일을 오전 8시 일정으로 등록합니다.</li>
+      <li>민사·행정·형사 제1심의 항소 제기 마감일을 오전 8시 일정으로 등록합니다.</li>
+      <li>활성 사건을 오전 두 번, 오후 두 번 기본 조회하며 법원에서 확정일이 확인되면 자동 조회를 종료합니다.</li>
+      <li>버전 번호에서 변경 내역을 열 수 있습니다.</li>
+    </ul>
+    <div class="actions">
+      <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
+      <form method="dialog"><button type="submit" class="secondary" autofocus>닫기</button></form>
+    </div>
+  </dialog>
   <main>
     <section id="update-banner" class="notice update-banner" aria-label="업데이트 알림" hidden>
       <span id="update-message" role="status"></span>
@@ -49,7 +64,12 @@
         </div>
         <div id="finished-panel" role="tabpanel" aria-labelledby="finished-tab" tabindex="0" hidden></div>
       </section>
-      <section id="detail-card" class="card" hidden><div class="section-heading"><h2 id="detail-title">사건 결과</h2><span id="detail-time" class="hint"></span></div><dl id="detail"></dl><section id="progress-panel" hidden aria-labelledby="progress-heading"><h3 id="progress-heading">기일 사이 진행 내역</h3><p id="progress-range" class="hint"></p><p id="progress-status" class="hint" role="status"></p><ol id="progress-entries" class="progress-entries"></ol></section><p id="detail-error" class="error"></p></section>
+      <section id="detail-card" class="card" hidden><div class="section-heading"><h2 id="detail-title">사건 결과</h2><span id="detail-time" class="hint"></span></div><dl id="detail"></dl><section id="progress-panel" hidden aria-labelledby="progress-heading"><h3 id="progress-heading">기일 사이 진행 내역</h3><p id="progress-range" class="hint"></p><p id="progress-status" class="hint" role="status"></p><ol id="progress-entries" class="progress-entries"></ol></section>
+        <details id="representative-settings" hidden><summary>보정·항소 일정 수신자</summary>
+          <p class="hint">등록한 쪽의 대리인·변호인이 한 명으로 확인되면 자동으로 연결합니다. 여러 명이거나 자동 연결이 어려운 경우 법원 진행내역에 표시되는 내 이름을 입력하세요.</p>
+          <form id="representative-form"><label>대리인·변호인명<input id="representative-name" maxlength="100" autocomplete="off"></label><button class="secondary" type="submit">저장하고 다시 조회</button></form>
+          <p id="representative-status" class="hint" role="status"></p>
+        </details><p id="detail-error" class="error"></p></section>
       <section class="card"><div class="section-heading"><h2>최근 작업</h2><span class="hint">한국시간 기준 · 서버 재시작 후에도 조회 일정이 유지됩니다.</span></div><ul id="logs" class="logs"></ul></section>
     </section>
     <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" tabindex="0" hidden>

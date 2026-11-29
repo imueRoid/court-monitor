@@ -218,10 +218,54 @@ fn official_number(value: &Value, kinds: &HashMap<String, String>) -> String {
     }
 }
 
+fn party_finality(data: &Value, party: &str) -> String {
+    let party = qualified_name(&json!(party));
+    if party.is_empty() {
+        return String::new();
+    }
+    let candidates: Vec<_> = items(&data["dlt_btprtCttLst"])
+        .chain(items(&data["dlt_acsCttLst"]))
+        .map(|row| {
+            (
+                qualified_name(first(row, &["acsdFullNm", "btprtNmOrg", "btprtNm"])),
+                ["indvdCfmtnYmd", "btprtCfmtnYmd", "btprtCfmtnYmdView"]
+                    .iter()
+                    .map(|field| domain::day(&plain(&row[field])))
+                    .find(|date| !date.is_empty())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let exact: Vec<_> = candidates
+        .iter()
+        .filter(|(name, _)| name == &party)
+        .collect();
+    let matches = if exact.is_empty() {
+        candidates
+            .iter()
+            .filter(|(name, _)| {
+                name.chars().count() == party.chars().count()
+                    && name.chars().any(|ch| !"○●□*＊".contains(ch))
+                    && name
+                        .chars()
+                        .zip(party.chars())
+                        .all(|(a, b)| a == b || "○●□*＊".contains(a))
+            })
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [(_, date)] => date.clone(),
+        _ => String::new(),
+    }
+}
+
 fn summarize(
     data: &Value,
     progress: Option<&Value>,
     current: &str,
+    party: &str,
     kinds: &HashMap<String, String>,
 ) -> BTreeMap<String, String> {
     static BREAKS: LazyLock<Regex> =
@@ -394,7 +438,16 @@ fn summarize(
     if !result.is_empty() {
         appeals.push(result);
     }
-    let mut finality_day = domain::day(&plain(&basic["csCfmtnYmd"]));
+    let mut finality_day = [
+        domain::day(&plain(&basic["csCfmtnYmd"])),
+        progress
+            .map(|value| domain::day(&plain(&value["dma_csBasCtt"]["csCfmtnYmd"])))
+            .unwrap_or_default(),
+        party_finality(data, party),
+    ]
+    .into_iter()
+    .find(|at| !at.is_empty() && at >= &day && at <= &today)
+    .unwrap_or_default();
     if finality_day.is_empty() && !day.is_empty() {
         finality_day = items(&data["dlt_hrngProgCurst"])
             .chain(
@@ -405,11 +458,11 @@ fn summarize(
             .filter(|row| {
                 ["progCtt", "progCtt1", "progRslt"].iter().any(|key| {
                     let text: String = plain(&row[key]).split_whitespace().collect();
-                    matches!(text.as_str(), "판결확정" | "판결이확정됨")
+                    matches!(text.as_str(), "판결확정" | "판결이확정됨" | "재판확정")
                 })
             })
             .map(|row| domain::day(&plain(&row["progYmd"])))
-            .filter(|at| at >= &day)
+            .filter(|at| at >= &day && at <= &today)
             .max()
             .unwrap_or_default();
     }
@@ -452,12 +505,16 @@ fn snapshot(
     });
     let category = category(current, task);
     let mut o = Observation {
-        summary: summarize(data, progress, current, kinds),
+        summary: summarize(data, progress, current, party, kinds),
         warnings,
         case_category: category.to_owned(),
         party_role: party_role(party, category, data),
         ..Default::default()
     };
+    let (docket, opponent_filings) =
+        domain::docket::Docket::observe(data, progress, party, &o.party_role, category);
+    o.docket = Some(docket);
+    o.opponent_filings = opponent_filings;
     for basic in
         std::iter::once(&data["dma_csBasCtt"]).chain(progress.map(|data| &data["dma_csBasCtt"]))
     {
@@ -947,6 +1004,28 @@ impl Court {
 mod tests {
     use super::*;
 
+    #[test]
+    fn official_party_finality_applies_to_the_registered_defendant() {
+        let data = json!({"dma_csBasCtt":{"btprtUltmtThrstCtt":"징역 1년","btprtUltmtYmd":"20260103"},
+        "dlt_acsCttLst":[
+            {"btprtNm":"김가상","btprtCfmtnYmdView":"2026.01.31"},
+            {"btprtNm":"이가상","btprtCfmtnYmdView":""}
+        ]});
+        let observe = |name| {
+            snapshot(
+                &data,
+                None,
+                &HashMap::new(),
+                "HG",
+                "2026고단10",
+                name,
+                Vec::new(),
+            )
+        };
+        assert_eq!(observe("김가상").text("확정 여부"), "확정됨 (2026.01.31)");
+        assert!(!observe("이가상").finalized());
+    }
+
     #[tokio::test]
     async fn oversized_chunked_response_is_rejected() -> Result<()> {
         use std::{
@@ -1151,7 +1230,15 @@ mod tests {
             json!({"dxdyYmd":"20260131","dxdyKndNm":"판결선고기일","dxdyRsltNm":"무변론판결취소"}),
         );
         let read = |data: &Value| {
-            snapshot(data, None, &HashMap::new(), "CV", "2024가단1", "가상당사자", Vec::new())
+            snapshot(
+                data,
+                None,
+                &HashMap::new(),
+                "CV",
+                "2024가단1",
+                "가상당사자",
+                Vec::new(),
+            )
         };
         let first = read(&cancelled);
         assert_eq!(first.no_hearing_cancelled_through, "2026-01-31");
@@ -1180,7 +1267,8 @@ mod tests {
             domain::JudgmentStage::AwaitingVerdict
         );
 
-        let mut decided = read(&json!({"dma_csBasCtt":{"csUltmtYmd":"20260205","csUltmtDvsNm":"원고일부승"}}));
+        let mut decided =
+            read(&json!({"dma_csBasCtt":{"csUltmtYmd":"20260205","csUltmtDvsNm":"원고일부승"}}));
         decided.retain_judgment(&first);
         assert!(decided.order());
     }
@@ -1212,7 +1300,14 @@ mod tests {
         let data =
             json!({"dma_csBasCtt":{"btprtUltmtThrstCtt":"징역 1년","btprtUltmtYmd":"20260131"}});
         let read = |progress: &Value| {
-            summarize(&data, Some(progress), "2024고단3", &HashMap::new())["확정 여부"].clone()
+            summarize(
+                &data,
+                Some(progress),
+                "2024고단3",
+                "가상당사자",
+                &HashMap::new(),
+            )["확정 여부"]
+                .clone()
         };
         let mut progress = json!({"dlt_csProgCtt":[
             {"progYmd":"20260130","progCtt":"판결 확정"},

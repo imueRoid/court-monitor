@@ -209,6 +209,28 @@ def progress_interval(observed, now, timezone):
 
 def snapshot(result):
     summary = summarize_case(result)
+    data = result.get("general", {}).get("data", {})
+    pages = [page.get("data", {}) for page in result.get("progress", [])]
+    party = "".join(result.get("query", {}).get("party", "").split())
+    parties = [*(data.get("dlt_btprtCttLst") or []), *(data.get("dlt_acsCttLst") or [])]
+    def matches(row):
+        name = "".join(display_text(row.get("acsdFullNm") or row.get("btprtNmOrg") or row.get("btprtNm")).split())
+        return name == party or (len(name) == len(party) and any(ch not in "○●□*＊" for ch in name)
+                                 and all(a == b or a in "○●□*＊" for a, b in zip(name, party)))
+    selected = [row for row in parties if party and matches(row)]
+    evidence = [(page.get("dma_csBasCtt") or {}).get("csCfmtnYmd") for page in [data, *pages]]
+    if len(selected) == 1:
+        evidence.extend(selected[0].get(key) for key in ("indvdCfmtnYmd", "btprtCfmtnYmd", "btprtCfmtnYmdView"))
+    for page in [data, *pages]:
+        for row in [*(page.get("dlt_hrngProgCurst") or []), *(page.get("dlt_csProgCtt") or [])]:
+            if any("".join(display_text(row.get(key)).split()) in {"판결확정", "판결이확정됨", "재판확정"}
+                   for key in ("progCtt", "progCtt1", "progRslt")):
+                evidence.append(row.get("progYmd"))
+    today = datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+    judgment = clean_day(summary.get("선고일자"))
+    finality = next((day for value in evidence if (day := clean_day(value)) and judgment <= day <= today), "")
+    if finality:
+        summary["확정 여부"] = f"확정됨 ({finality.replace('-', '.')})"
     cancelled = set()
     no_hearing_cancelled = set()
     hearings = extract_hearings(result, cancelled=cancelled, no_hearing_cancelled=no_hearing_cancelled)
@@ -225,6 +247,30 @@ def snapshot(result):
 def has_order(summary):
     order = summary.get("판결 주문", "").strip()
     return order not in UNKNOWN and not no_hearing_judgment_cancelled(order)
+
+def confirmed_finality(summary):
+    text = summary.get("확정 여부", "")
+    return text.startswith("확정됨") and bool(clean_day(text))
+
+
+REGULAR_HOURS = (9, 11, 14, 17)
+
+
+def next_regular_check(moment):
+    seoul = moment.astimezone(ZoneInfo("Asia/Seoul"))
+    slots = [seoul.replace(hour=hour, minute=0, second=0, microsecond=0) for hour in REGULAR_HOURS]
+    return next((slot for slot in slots if slot > seoul), slots[0] + timedelta(days=1)).astimezone(moment.tzinfo)
+
+
+def regular_check_due(stamp):
+    seoul = datetime.fromtimestamp(stamp, ZoneInfo("Asia/Seoul"))
+    return seoul.hour in REGULAR_HOURS and not (seoul.minute or seoul.second or seoul.microsecond)
+
+
+def reserve_regular_checks(moment, count, limit):
+    seoul = moment.astimezone(ZoneInfo("Asia/Seoul"))
+    remaining = sum(hour > seoul.hour for hour in REGULAR_HOURS)
+    return count + remaining >= max(limit, len(REGULAR_HOURS))
 
 
 def schedule(settings, now, observed, previous):
@@ -243,12 +289,14 @@ def schedule(settings, now, observed, previous):
         remembered = ""
     verdict_day = clean_day(observed["summary"].get("선고일자")) or max(verdict_days, default="") or remembered
     day_count = previous.get("verdict_count", 0) if previous.get("verdict_count_day") == today else 0
+    regular = next_regular_check(local)
     if has_order(observed["summary"]):
-        return {"state": "done", "next_check": None, "verdict_day": verdict_day,
+        due = None if confirmed_finality(observed["summary"]) else regular.timestamp()
+        return {"state": "done", "next_check": due, "verdict_day": verdict_day,
                 "verdict_count": day_count, "verdict_count_day": today}
     start = local.replace(hour=settings.watch_start_hour, minute=0, second=0, microsecond=0)
     end = local.replace(hour=settings.watch_end_hour, minute=0, second=0, microsecond=0)
-    baseline = local + timedelta(hours=settings.base_poll_hours)
+    baseline = min(local + timedelta(hours=settings.base_poll_hours), regular)
     state = "monitoring"
     if verdict_day and verdict_day <= today:
         state = "awaiting_order"
@@ -257,12 +305,15 @@ def schedule(settings, now, observed, previous):
         first_check = max(start, verdict.moment(settings.timezone) + timedelta(minutes=settings.hearing_delay_minutes)) if verdict else start
         if local >= first_check:
             day_count += 1
-        if local < first_check and first_check < end:
+        if reserve_regular_checks(local, day_count, settings.verdict_checks_per_day):
+            due = regular
+        elif local < first_check and first_check < end:
             due = first_check
         elif local < end and day_count < settings.verdict_checks_per_day:
             due = min(local + timedelta(minutes=settings.verdict_retry_minutes), end)
         else:
             due = start + timedelta(days=1)
+        due = min(due, regular)
     else:
         due = baseline
         for hearing in hearings:

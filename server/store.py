@@ -11,8 +11,9 @@ from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from .case_identity import case_category
-from .domain import (Hearing, calendar_hearings, event_payload, has_order, next_hearing,
-                     no_hearing_judgment_cancelled, normalize_observed, schedule)
+from .domain import (Hearing, calendar_hearings, confirmed_finality, event_payload, has_order, next_hearing,
+                     next_regular_check, no_hearing_judgment_cancelled, normalize_observed,
+                     regular_check_due, reserve_regular_checks, schedule)
 
 
 def encode(value):
@@ -236,16 +237,31 @@ class Store:
                     (plan["state"], encode(observed), due, plan["verdict_day"],
                      plan["verdict_count"], plan["verdict_count_day"], row["id"]))
 
+    def initialize_regular_polling(self, now=None):
+        now = time.time() if now is None else now
+        regular = next_regular_check(datetime.fromtimestamp(now, timezone.utc)).timestamp()
+        with self.db(True) as db:
+            if db.execute("SELECT 1 FROM meta WHERE key='regular_case_polling_initialized'").fetchone():
+                return
+            rows = db.execute("SELECT id,snapshot FROM cases WHERE active=1 AND state='done' AND next_check IS NULL")
+            ids = [(now, row["id"]) for row in rows
+                   if not confirmed_finality(json.loads(row["snapshot"]).get("summary", {}))]
+            db.executemany("UPDATE cases SET next_check=? WHERE id=?", ids)
+            db.execute("UPDATE cases SET next_check=? WHERE active=1 AND state!='done' AND next_check>?", (regular, regular))
+            db.execute("INSERT INTO meta(key,value) VALUES ('regular_case_polling_initialized','true')")
+
     def claim_case(self, now, settings=None):
         with self.db(True) as db:
             rows = db.execute("SELECT * FROM cases WHERE (active=1 OR manual=1) AND next_check IS NOT NULL AND next_check<=? AND lease_until<=? ORDER BY next_check", (now, now)).fetchall()
             for row in rows:
-                if settings and row["state"] == "awaiting_order" and not row["manual"]:
+                if (settings and row["state"] == "awaiting_order" and not row["manual"]
+                        and not regular_check_due(row["next_check"])):
                     local = datetime.fromtimestamp(now, ZoneInfo(settings.timezone))
                     start = local.replace(hour=settings.watch_start_hour, minute=0, second=0, microsecond=0)
                     capped = row["verdict_count_day"] == local.date().isoformat() and row["verdict_count"] >= settings.verdict_checks_per_day
                     if local.hour < settings.watch_start_hour or local.hour >= settings.watch_end_hour or capped:
                         due = start if local < start and not capped else start + timedelta(days=1)
+                        due = min(due, next_regular_check(local))
                         db.execute("UPDATE cases SET next_check=? WHERE id=?", (due.timestamp(), row["id"]))
                         continue
                 token = uuid.uuid4().hex
@@ -268,6 +284,11 @@ class Store:
                     previous.get("no_hearing_cancelled_through", ""),
                     observed.get("no_hearing_cancelled_through", "")),
             })
+            previous_summary = previous.get("summary", {})
+            summary = observed["summary"]
+            if (confirmed_finality(previous_summary) and not confirmed_finality(summary)
+                    and has_order(summary) and summary.get("선고일자") == previous_summary.get("선고일자")):
+                summary["확정 여부"] = previous_summary["확정 여부"]
             plan = schedule(settings, moment, observed, dict(row))
             due = now if row["manual"] else plan["next_check"]
             db.execute("""UPDATE cases SET state=?,snapshot=?,last_checked=?,next_check=?,last_error='',failures=0,
@@ -328,14 +349,19 @@ class Store:
             failures = row["failures"] + 1
             due = now if row["manual"] else now + min(21600, 900 * 2 ** min(failures - 1, 6))
             count, count_day = row["verdict_count"], row["verdict_count_day"]
+            local = datetime.fromtimestamp(now, ZoneInfo(settings.timezone if settings else "Asia/Seoul"))
+            regular = next_regular_check(local).timestamp()
             if settings and row["state"] == "awaiting_order":
-                local = datetime.fromtimestamp(now, ZoneInfo(settings.timezone))
                 today = local.date().isoformat()
                 count = (count if count_day == today else 0) + 1
                 count_day = today
                 due_local = datetime.fromtimestamp(due, local.tzinfo)
-                if not row["manual"] and (count >= settings.verdict_checks_per_day or due_local.hour >= settings.watch_end_hour or due_local.date() > local.date()):
-                    due = (local.replace(hour=settings.watch_start_hour, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+                if not row["manual"] and (reserve_regular_checks(local, count, settings.verdict_checks_per_day)
+                        or due_local.hour >= settings.watch_end_hour or due_local.date() > local.date()):
+                    due = regular
+            due = min(due, regular)
+            if not row["manual"] and row["state"] == "done" and confirmed_finality(json.loads(row["snapshot"]).get("summary", {})):
+                due = None
             db.execute("UPDATE cases SET last_error=?,failures=?,next_check=?,verdict_count=?,verdict_count_day=?,lease_until=0,lease_token='' WHERE id=?",
                        (message[:1000], failures, due, count, count_day, key))
             self._log(db, key, now, "error", message[:1000])

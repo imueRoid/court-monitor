@@ -137,6 +137,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/cases/delete", post(delete))
         .route("/api/cases/{id}/refresh", post(refresh))
         .route("/api/cases/{id}/detail-refresh", post(detail_refresh))
+        .route("/api/cases/{id}/representative", post(case_representative))
         .route("/api/cases/{id}/active", post(active))
         .route("/api/cases/{id}/events", get(events))
         .route("/api/logs", get(logs))
@@ -384,6 +385,11 @@ fn validated(mut case: CaseInput) -> Reply<CaseInput> {
     case.case_number = court::number(&case.case_number).map_err(|err| invalid(&err.to_string()))?;
     case.court = case.court.trim().to_owned();
     case.party = case.party.chars().filter(|c| !c.is_whitespace()).collect();
+    case.representative = case
+        .representative
+        .as_deref()
+        .map(representative_name)
+        .transpose()?;
     if case.court.chars().count() < 2 || case.party.chars().count() < 2 {
         return Err(invalid("두 글자 이상 입력하세요."));
     }
@@ -452,6 +458,31 @@ async fn detail_refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
         .await?
         .map(Json)
         .ok_or_else(missing)
+}
+
+#[derive(Deserialize)]
+struct Representative {
+    name: String,
+}
+
+fn representative_name(name: &str) -> Reply<String> {
+    let name = name.trim();
+    if name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(invalid("대리인·변호인 이름을 확인하세요."));
+    }
+    Ok(name.to_owned())
+}
+
+async fn case_representative(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(input): Json<Representative>,
+) -> Reply<Json<Value>> {
+    let name = representative_name(&input.name)?;
+    if !blocking(move || app.store.set_representative(&id, &name)).await? {
+        return Err(fail(StatusCode::NOT_FOUND, "사건을 찾지 못했습니다."));
+    }
+    Ok(Json(json!({"ok":true})))
 }
 
 #[derive(Deserialize)]

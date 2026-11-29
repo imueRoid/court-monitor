@@ -121,13 +121,22 @@ class NativeNasTests(unittest.TestCase):
                 policy = requests.get(base + "/privacy", allow_redirects=False, timeout=2)
                 self.assertEqual(policy.status_code, 200)
                 self.assertIn("calendar.app.created", policy.text)
-                self.assertIn('id="dashboard-tabs"', session.get(base + "/", timeout=2).text)
+                dashboard = session.get(base + "/", timeout=2).text
+                self.assertIn('id="dashboard-tabs"', dashboard)
+                self.assertIn('<dialog id="changelog"', dashboard)
                 self.assertEqual(requests.get(base + "/api/update", timeout=2).status_code, 401)
                 self.assertEqual(requests.get(base + "/api/diagnostics", timeout=2).status_code, 401)
                 bootstrap = session.get(base + "/api/bootstrap", timeout=2).json()
                 self.assertTrue(bootstrap["diagnostics_available"])
                 self.assertEqual(bootstrap["csrf_token"], legacy_auth.csrf_token(legacy_session))
                 self.assertEqual(bootstrap["google"]["calendar_id"], "fixture-calendar")
+                representative_url = f"{base}/api/cases/{key}/representative"
+                self.assertEqual(session.post(representative_url, json={"name":"가상대리인"},
+                    timeout=2).status_code, 403)
+                self.assertTrue(session.post(representative_url, json={"name":"가상대리인"},
+                    headers={"X-CSRF-Token": bootstrap["csrf_token"]}, timeout=2).ok)
+                self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["cases"][0]["representative"],
+                    "가상대리인")
                 redirect_uri = base + "/oauth/google/callback"
                 shared_callback = "https://court.imue.one/oauth/google/callback"
                 vault.set("google_client", {"client_id": "fixture.apps.googleusercontent.com",

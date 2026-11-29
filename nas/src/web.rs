@@ -270,6 +270,7 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
     let settings = Arc::new(Settings::from_env()?);
     let store = Store::open(&settings.database)?;
     store.resume_no_hearing_cancelled_cases(crate::store::now(), &settings)?;
+    store.initialize_regular_polling(crate::store::now(), &settings)?;
     let auth = Arc::new(Auth::new(store.clone(), &settings)?);
     let google = Arc::new(Google::new(store.clone(), settings.clone())?);
     let broker_cleanup = google.broker_enabled().then(|| {
