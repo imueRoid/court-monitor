@@ -55,6 +55,7 @@ pub struct CaseJob {
     pub court: String,
     pub number: String,
     pub party: String,
+    pub lawyer_name: String,
     pub lease: String,
 }
 
@@ -219,12 +220,21 @@ impl Store {
         })
     }
 
-    pub fn set_representative(&self, id: &str, name: &str) -> Result<bool> {
+    pub fn set_representative(&self, id: &str, name: &str, apply_all: bool) -> Result<bool> {
         self.write(|db| {
-            Ok(db.execute(
+            let time = now();
+            let updated = db.execute(
                 "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3",
-                params![name, now(), id],
-            )? != 0)
+                params![if apply_all { "" } else { name }, time, id],
+            )? != 0;
+            if updated && apply_all {
+                set_meta(db, "lawyer_name", name)?;
+                db.execute(
+                    "UPDATE cases SET manual=1,next_check=?1 WHERE representative='' AND active=1",
+                    [time],
+                )?;
+            }
+            Ok(updated)
         })
     }
 
@@ -353,8 +363,22 @@ impl Store {
         let mut statement = db.prepare(&query)?;
         let mut rows = statement.query(params_from_iter(terms.iter()))?;
         let mut cases = Vec::new();
+        let default_lawyer = meta::<String>(&db, "lawyer_name")?.unwrap_or_default();
         while let Some(row) = rows.next()? {
-            let observed = Observation::read(&row.get::<_, String>("snapshot")?)?;
+            let mut observed = Observation::read(&row.get::<_, String>("snapshot")?)?;
+            let representative: String = row.get("representative")?;
+            let lawyer_name = if representative.is_empty() {
+                &default_lawyer
+            } else {
+                &representative
+            };
+            if observed
+                .counsel
+                .as_ref()
+                .is_some_and(|counsel| &counsel.name != lawyer_name)
+            {
+                observed.counsel = None;
+            }
             let number = row.get::<_, String>("case_number")?;
             let verdict_day: String = row.get("verdict_day")?;
             let next_hearing = observed.next(moment);
@@ -365,7 +389,7 @@ impl Store {
                 &observed.case_category
             };
             cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
-                "party":row.get::<_,String>("party")?,"representative":row.get::<_,String>("representative")?,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
+                "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
                 "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
@@ -472,7 +496,8 @@ impl Store {
 
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
-            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check
+            let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
+            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative
                 FROM cases WHERE (active OR manual) AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
@@ -489,7 +514,9 @@ impl Store {
                         continue;
                     }
                 }
-                let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party:r.get(3)?,lease:hex::encode(random::<16>()?) };
+                let representative: String = r.get(9)?;
+                let lawyer_name = if representative.is_empty() { default_lawyer.clone() } else { representative };
+                let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party:r.get(3)?,lawyer_name,lease:hex::encode(random::<16>()?) };
                 db.execute("UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",params![at+600.0,job.lease,job.id])?;
                 return Ok(Some(job));
             }
@@ -502,13 +529,32 @@ impl Store {
             let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
             let Some((manual,day,count,count_day,snapshot,representative)) = row else { return Ok(()); };
-            let previous = Observation::read(&snapshot)?;
+            let current_lawyer = if representative.is_empty() {
+                meta::<String>(db, "lawyer_name")?.unwrap_or_default()
+            } else { representative };
+            if current_lawyer != job.lawyer_name {
+                db.execute("UPDATE cases SET manual=1,next_check=?1,lease_until=0,lease_token='' WHERE id=?2",
+                    params![at,job.id])?;
+                return Ok(());
+            }
+            let mut previous = Observation::read(&snapshot)?;
+            let previous_party = previous.counsel.as_ref().map_or(job.party.as_str(), |counsel| counsel.client.as_str());
+            let current_party = o.counsel.as_ref().map_or(job.party.as_str(), |counsel| counsel.client.as_str());
+            if previous_party != current_party {
+                previous.summary.clear();
+            }
             o.retain_judgment(&previous);
-            o.opponent_filings.extend(previous.opponent_filings);
+            if o.counsel == previous.counsel && (current_lawyer.is_empty() || o.counsel.is_some()) {
+                o.opponent_filings.extend(previous.opponent_filings);
+            }
             let moment = local(at,s.timezone);
             let plan = schedule(s,moment,&o,&day,count,&count_day);
             let today = local(at, chrono_tz::Asia::Seoul).date_naive();
-            let deadline = judgment_deadline(&o, &job.number, &representative, today);
+            let deadline = if current_lawyer.is_empty() || o.counsel.is_some() {
+                judgment_deadline(&o, &job.number, &current_lawyer, today)
+            } else {
+                JudgmentDeadline::None
+            };
             o.awaiting_judgment_service = matches!(deadline, JudgmentDeadline::WaitingForService)
                 && !db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE case_id=?1 AND signature='reminder|file-appeal')",
@@ -522,8 +568,8 @@ impl Store {
             for hearing in o.calendar_hearings(moment) {
                 observe_event(db, job, hearing, &o, &signatures, moment)?;
             }
-            if let Some(docket) = o.docket.as_ref().filter(|_| o.warnings.is_empty()) {
-                for reminder in docket.reminders(&job.number, &o.case_category, &representative, today) {
+            if let Some(docket) = o.docket.as_ref().filter(|_| o.counsel.is_some() && o.warnings.is_empty()) {
+                for reminder in docket.reminders(&job.number, &o.case_category, &current_lawyer, today) {
                     observe_reminder(db, job, reminder, at)?;
                 }
             }
@@ -806,6 +852,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bulk_counsel_is_a_default_and_unmatched_cases_keep_their_input() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let cases: Vec<_> = (1..=3)
+            .map(|n| CaseInput {
+                court: "가상법원".into(),
+                case_number: format!("2026가단{n}"),
+                party: format!("가상당사자{n}"),
+                representative: (n == 3).then(|| "다른변호사".into()),
+            })
+            .collect();
+        let ids = store.import(&cases)?;
+        assert!(store.set_representative(&ids[0], "김가상", false)?);
+        assert_eq!(store.meta::<String>("lawyer_name")?, None);
+        assert!(store.set_representative(&ids[0], "김가상", true)?);
+        assert_eq!(
+            store.meta::<String>("lawyer_name")?.as_deref(),
+            Some("김가상")
+        );
+        let page = store.page("", 1, 10, CaseScope::All, chrono_tz::Asia::Seoul, false)?;
+        let find = |index: usize| {
+            page["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == ids[index])
+                .unwrap()
+        };
+        for index in [0, 1] {
+            let row = find(index);
+            assert_eq!(row["lawyer_name"], "김가상");
+            assert_eq!(row["representative"], "");
+            assert!(row["observed"]["counsel"].is_null());
+            assert_eq!(row["refresh_pending"], true);
+        }
+        assert_eq!(find(2)["lawyer_name"], "다른변호사");
+        assert_eq!(find(2)["refresh_pending"], false);
+        Ok(())
+    }
+
+    #[test]
     fn closed_cases_keep_four_daily_checks_until_the_court_confirms_finality() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
@@ -899,7 +986,8 @@ mod tests {
             store.export()?["cases"][0]["query"]["representative"],
             "김가상"
         );
-        let general = json!({"dlt_aplntCttLst":[{"btprtDvsNm":"원고"}]});
+        let general = json!({"dlt_aplntCttLst":[{"btprtDvsNm":"원고"}],
+            "dlt_agntCttLst":[{"agntDvsNm":"원고 소송대리인","agntNm":"김가상"}]});
         let progress = json!({"dlt_csProgCtt":[
             {"progYmd":"20261109","progCtt":"원고 소송대리인 김가상에게 항소기록접수통지서 송달","progRslt":"2026.11.10 도달"},
             {"progYmd":"20261125","progCtt":"원고 소송대리인 김가상에게 보정명령 송달","progRslt":"2026.11.28 도달"},
@@ -912,9 +1000,17 @@ mod tests {
             "원고",
             "민사",
         );
+        let counsel = crate::domain::docket::counsel::identify(
+            &general,
+            "김가상",
+            "가상당사자",
+            "원고",
+            false,
+        );
         let observed = |upcoming: &str, filings: BTreeSet<String>| Observation {
             case_category: "민사".into(),
             docket: Some(docket.clone()),
+            counsel: counsel.clone(),
             opponent_filings: filings,
             hearings: ["2026-11-20", upcoming]
                 .into_iter()

@@ -105,6 +105,8 @@ pub struct Observation {
     pub party_role: String,
     #[serde(skip)]
     pub docket: Option<docket::Docket>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counsel: Option<docket::counsel::Counsel>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub opponent_filings: BTreeSet<String>,
     pub awaiting_judgment_service: bool,

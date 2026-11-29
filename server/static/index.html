@@ -13,17 +13,24 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>내 대리인·변호인에게 도달한 보정명령과 보정권고의 제출 알림을 추가했습니다.</li>
-      <li>지난 기일부터 새 기일 전까지 상대측 서류가 접수되면 기일 메모에 표시합니다.</li>
-      <li>민사·형사 항소이유서 제출마감일을 오전 8시 일정으로 등록합니다.</li>
-      <li>민사·행정·형사 제1심의 항소 제기 마감일을 오전 8시 일정으로 등록합니다.</li>
-      <li>활성 사건을 오전 두 번, 오후 두 번 기본 조회하며 법원에서 확정일이 확인되면 자동 조회를 종료합니다.</li>
-      <li>버전 번호에서 변경 내역을 열 수 있습니다.</li>
+      <li>첫 설정에서 변호사 실명을 등록하고, 법원 명단의 변호사와 법무법인 담당변호사를 확인합니다.</li>
+      <li>법원에서 확인된 대리 관계를 기준으로 보정·항소 일정을 등록합니다.</li>
+      <li>사건에서 입력한 이름을 전체 사건의 기본값으로 적용할 수 있으며, 대리 관계가 확인되지 않은 사건은 개별 입력란을 표시합니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
       <form method="dialog"><button type="submit" class="secondary" autofocus>닫기</button></form>
     </div>
+  </dialog>
+  <dialog id="representative-scope" aria-labelledby="representative-scope-title">
+    <h2 id="representative-scope-title">변호사 이름 적용 범위</h2>
+    <p id="representative-scope-text"></p>
+    <p class="hint">개별 변호사 이름을 저장한 다른 사건은 해당 이름으로 확인합니다.</p>
+    <form method="dialog" class="actions">
+      <button class="secondary" value="cancel">돌아가기</button>
+      <button class="secondary" value="one" autofocus>이 사건만</button>
+      <button value="all">전체 사건에서 확인</button>
+    </form>
   </dialog>
   <main>
     <section id="update-banner" class="notice update-banner" aria-label="업데이트 알림" hidden>
@@ -42,7 +49,7 @@
       <section class="card"><h2>사건 등록</h2><form id="case-form" autocomplete="off">
         <label class="court-field">법원<input id="court" name="court" placeholder="법원 이름을 입력하세요" required minlength="2" maxlength="100"><div id="suggestions" class="suggestions" hidden></div></label>
         <label>사건번호<input id="case-number" name="case_number" placeholder="예: 2024가단12345" required maxlength="30"></label>
-        <label>당사자명<input id="party" name="party" placeholder="2글자 이상" required minlength="2" maxlength="100"></label>
+        <label>법원 조회용 이름<input id="party" name="party" placeholder="나의 사건검색에 입력하는 당사자명" required minlength="2" maxlength="100"></label>
         <button type="submit" id="add">사건 등록</button>
       </form><p class="hint">등록 후 서버가 자동 조회합니다. 기존 데스크톱 조회 이력 JSON도 가져올 수 있습니다.</p>
       <div class="actions"><button id="import" class="secondary">기존 이력 가져오기</button><input id="import-file" type="file" accept=".json,application/json" hidden><button id="export" class="secondary">사건 목록 내보내기</button></div></section>
@@ -65,9 +72,9 @@
         <div id="finished-panel" role="tabpanel" aria-labelledby="finished-tab" tabindex="0" hidden></div>
       </section>
       <section id="detail-card" class="card" hidden><div class="section-heading"><h2 id="detail-title">사건 결과</h2><span id="detail-time" class="hint"></span></div><dl id="detail"></dl><section id="progress-panel" hidden aria-labelledby="progress-heading"><h3 id="progress-heading">기일 사이 진행 내역</h3><p id="progress-range" class="hint"></p><p id="progress-status" class="hint" role="status"></p><ol id="progress-entries" class="progress-entries"></ol></section>
-        <details id="representative-settings" hidden><summary>보정·항소 일정 수신자</summary>
-          <p class="hint">등록한 쪽의 대리인·변호인이 한 명으로 확인되면 자동으로 연결합니다. 여러 명이거나 자동 연결이 어려운 경우 법원 진행내역에 표시되는 내 이름을 입력하세요.</p>
-          <form id="representative-form"><label>대리인·변호인명<input id="representative-name" maxlength="100" autocomplete="off"></label><button class="secondary" type="submit">저장하고 다시 조회</button></form>
+        <details id="representative-settings" hidden><summary id="representative-heading">대리인 정보</summary>
+          <p id="representative-evidence" class="hint" role="status"></p>
+          <form id="representative-form"><label>변호사 실명<input id="representative-name" maxlength="100" autocomplete="off"></label><button class="secondary" type="submit">저장하고 확인</button></form>
           <p id="representative-status" class="hint" role="status"></p>
         </details><p id="detail-error" class="error"></p></section>
       <section class="card"><div class="section-heading"><h2>최근 작업</h2><span class="hint">한국시간 기준 · 서버 재시작 후에도 조회 일정이 유지됩니다.</span></div><ul id="logs" class="logs"></ul></section>

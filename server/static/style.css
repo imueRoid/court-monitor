@@ -19,8 +19,9 @@
 #progress-panel{margin-top:20px;border-top:1px solid #dbe5e0;padding-top:12px}
 .update-banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;background:#eef7f0;border-color:#abcdb8}
 .title-version{color:#c4d7db;background:transparent;border:0;padding:4px;font-size:.46em;font-weight:500;white-space:nowrap;text-decoration:underline;text-underline-offset:3px}
-#changelog{width:min(32rem,calc(100% - 28px));padding:24px;border:1px solid #dfe7eb;border-radius:12px;color:#172a36}
-#changelog::backdrop{background:#112f3966}
+#changelog,#representative-scope{width:min(32rem,calc(100% - 28px));padding:24px;border:1px solid #dfe7eb;border-radius:12px;color:#172a36}
+#changelog::backdrop,#representative-scope::backdrop{background:#112f3966}
+#representative-scope form{display:flex;flex-wrap:wrap;justify-content:flex-end}
 #changelog ul{padding-inline-start:20px;line-height:1.7}
 #changelog form{display:block;margin-left:auto}
 #representative-settings{margin-top:16px}

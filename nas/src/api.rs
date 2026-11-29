@@ -219,6 +219,13 @@ struct LoginInput {
     password: String,
 }
 
+#[derive(Deserialize)]
+struct SetupInput {
+    password: String,
+    #[serde(default)]
+    lawyer_name: String,
+}
+
 fn with_cookie(app: &App, headers: &HeaderMap, value: Value, token: &str) -> Response {
     let mut response = Json(value).into_response();
     response
@@ -230,13 +237,17 @@ fn with_cookie(app: &App, headers: &HeaderMap, value: Value, token: &str) -> Res
 async fn setup(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(input): Json<LoginInput>,
+    Json(input): Json<SetupInput>,
 ) -> Reply<Response> {
     if !(8..=256).contains(&input.password.chars().count()) {
         return Err(invalid("비밀번호는 8~256자여야 합니다."));
     }
+    let lawyer_name = representative_name(&input.lawyer_name)?;
+    if lawyer_name.is_empty() {
+        return Err(invalid("변호사 실명을 입력하세요."));
+    }
     let auth = app.auth.clone();
-    let session = blocking(move || auth.setup(&input.password))
+    let session = blocking(move || auth.setup(&input.password, &lawyer_name))
         .await?
         .ok_or_else(|| {
             fail(
@@ -463,12 +474,19 @@ async fn detail_refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
 #[derive(Deserialize)]
 struct Representative {
     name: String,
+    #[serde(default)]
+    apply_all: bool,
 }
 
 fn representative_name(name: &str) -> Reply<String> {
     let name = name.trim();
-    if name.chars().count() > 100 || name.chars().any(char::is_control) {
-        return Err(invalid("대리인·변호인 이름을 확인하세요."));
+    if !name.is_empty()
+        && (!(2..=100).contains(&name.chars().count())
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || "○●□*＊".contains(ch)))
+    {
+        return Err(invalid("변호사 실명을 입력하세요."));
     }
     Ok(name.to_owned())
 }
@@ -479,7 +497,10 @@ async fn case_representative(
     Json(input): Json<Representative>,
 ) -> Reply<Json<Value>> {
     let name = representative_name(&input.name)?;
-    if !blocking(move || app.store.set_representative(&id, &name)).await? {
+    if input.apply_all && name.is_empty() {
+        return Err(invalid("전체 사건에서 확인할 변호사 실명을 입력하세요."));
+    }
+    if !blocking(move || app.store.set_representative(&id, &name, input.apply_all)).await? {
         return Err(fail(StatusCode::NOT_FOUND, "사건을 찾지 못했습니다."));
     }
     Ok(Json(json!({"ok":true})))

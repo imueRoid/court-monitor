@@ -8,13 +8,15 @@ use serde_json::Value;
 use std::{collections::BTreeSet, sync::LazyLock};
 use unicode_normalization::UnicodeNormalization;
 
+#[path = "counsel.rs"]
+pub mod counsel;
+
 pub const CORRECTION: &str = "보정명령 제출";
 pub const APPEAL: &str = "항소이유서 제출마감일";
 const FILE_APPEAL: &str = "항소 제기 마감일";
 
 #[derive(Clone, Debug, Default)]
 pub struct Docket {
-    representatives: Vec<String>,
     own_side: String,
     appellant: bool,
     appeal_filed: String,
@@ -23,6 +25,7 @@ pub struct Docket {
     deliveries: Vec<Service>,
     extension: bool,
     judgment_received: Option<NaiveDate>,
+    counsel_firm: String,
 }
 
 #[derive(Clone, Debug)]
@@ -89,19 +92,22 @@ fn against(own: &str, other: &str) -> bool {
     .any(|&(a, b)| (own, other) == (a, b) || (own, other) == (b, a))
 }
 
+const REPRESENTATIVE_LABELS: [&str; 7] = [
+    "담당변호사",
+    "소송대리인",
+    "법정대리인",
+    "국선변호인",
+    "변호인",
+    "대리인",
+    "변호사",
+];
+
 fn represents(text: &str) -> Option<&str> {
-    [
-        "담당변호사",
-        "소송대리인",
-        "국선변호인",
-        "변호인",
-        "대리인",
-        "변호사",
-    ]
-    .into_iter()
-    .filter_map(|label| text.rsplit_once(label))
-    .min_by_key(|(_, name)| name.len())
-    .map(|(_, name)| name.trim().trim_start_matches([':', '：']))
+    REPRESENTATIVE_LABELS
+        .into_iter()
+        .filter_map(|label| text.rsplit_once(label))
+        .min_by_key(|(_, name)| name.len())
+        .map(|(_, name)| name.trim().trim_start_matches([':', '：']))
 }
 
 fn is_appellant(text: &str) -> bool {
@@ -215,6 +221,10 @@ fn completed_delivery(row: &Value, sent: &str, content: &str) -> Option<Service>
 }
 
 impl Docket {
+    pub fn bind_counsel(&mut self, counsel: &counsel::Counsel) {
+        self.counsel_firm = compact(&counsel.firm);
+    }
+
     pub fn observe(
         data: &Value,
         progress: Option<&Value>,
@@ -233,25 +243,7 @@ impl Docket {
         )
         .filter(|row| criminal || side(&plain(&row["btprtDvsNm"])) == own_side)
         .count();
-        let (list, role_field, name_field) = if criminal {
-            ("dlt_atrnyCttLst", "atrnyDvsNm", "atrnyFullNm")
-        } else {
-            ("dlt_agntCttLst", "agntDvsNm", "agntNm")
-        };
-        let representatives = rows(&data[list])
-            .filter(|row| {
-                let label = plain(&row[role_field]);
-                !own_side.is_empty()
-                    && (side(&label) == own_side
-                        || criminal && own_side == "피고인" && side(&label).is_empty())
-            })
-            .map(|row| compact(&plain(&row[name_field])))
-            .filter(|name| !name.is_empty())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
         let mut docket = Self {
-            representatives,
             own_side: own_side.to_owned(),
             multiple_parties: own_rows > 1,
             represented_party: compact(party),
@@ -306,7 +298,9 @@ impl Docket {
             }
             if !own_side.is_empty()
                 && actor == own_side
-                && (!docket.multiple_parties || text.contains(&docket.represented_party))
+                && (!docket.multiple_parties
+                    || !docket.represented_party.is_empty()
+                        && text.contains(&docket.represented_party))
                 && ["항소장제출", "항소장접수", "항소제기", "항소"]
                     .iter()
                     .any(|word| text.ends_with(word))
@@ -317,7 +311,9 @@ impl Docket {
             }
             if !own_side.is_empty()
                 && actor == own_side
-                && (!docket.multiple_parties || text.contains(&docket.represented_party))
+                && (!docket.multiple_parties
+                    || !docket.represented_party.is_empty()
+                        && text.contains(&docket.represented_party))
                 && extension_order(&text)
             {
                 docket.extension = true;
@@ -340,18 +336,23 @@ impl Docket {
 
     fn representative_matches(&self, recipient: &str, name: &str) -> bool {
         let who = side(recipient);
-        if against(&self.own_side, who) {
+        if name.is_empty() || against(&self.own_side, who) {
             return false;
         }
-        let candidate = represents(recipient).unwrap_or(recipient);
-        let candidate = compact(candidate);
-        if !name.is_empty() {
-            return candidate == name;
-        }
-        !self.multiple_parties
-            && self.representatives.len() == 1
-            && self.representatives[0] == candidate
-            && (who == self.own_side || who.is_empty())
+        REPRESENTATIVE_LABELS
+            .into_iter()
+            .filter_map(|label| {
+                recipient
+                    .split_once(label)
+                    .map(|(_, candidate)| candidate.trim())
+            })
+            .chain(std::iter::once(recipient))
+            .any(|candidate| {
+                counsel::listed_attorney(candidate, name)
+                    || !self.counsel_firm.is_empty()
+                        && who == self.own_side
+                        && compact(candidate) == self.counsel_firm
+            })
     }
 
     pub fn reminders(
@@ -638,7 +639,7 @@ mod tests {
         ]});
         let today = date("2026-11-29");
         let read = |p: &Value| Docket::observe(&general, Some(p), "가상당사자", "원고", "민사").0;
-        let normal = read(&progress).reminders("2026나10", "민사", "", today);
+        let normal = read(&progress).reminders("2026나10", "민사", "김가상", today);
         assert_eq!(normal[0].date, date("2026-12-28"));
         assert!(read(&progress)
             .reminders("2026다10", "민사", "", today)
@@ -647,7 +648,7 @@ mod tests {
             "progYmd":"20261129","progCtt":"원고 소송대리인 김가상에게 항소이유서 제출기간 연장결정 송달",
             "progRslt":"2026.11.29 도달"
         }));
-        let extended = read(&progress).reminders("2026나10", "민사", "", today);
+        let extended = read(&progress).reminders("2026나10", "민사", "김가상", today);
         assert_eq!(extended[0].date, date("2027-01-25"));
         assert_eq!(normal[0].signature, extended[0].signature);
 
@@ -666,7 +667,7 @@ mod tests {
             "형사",
         );
         assert_eq!(
-            docket.reminders("2026노1", "형사", "", today)[0].date,
+            docket.reminders("2026노1", "형사", "김가상", today)[0].date,
             date("2026-12-21")
         );
         let (respondent, _) = Docket::observe(

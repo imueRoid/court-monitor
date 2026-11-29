@@ -7,7 +7,7 @@ Intel/AMD x86_64 CPU와 Container Manager를 사용하는 NAS 기준입니다. �
 1. [시놀로지용 Compose 파일](https://raw.githubusercontent.com/imueRoid/court-monitor/main/compose.synology.yaml)을 `compose.synology.yaml`로 내려받습니다. 기본값으로 설치할 수 있습니다.
 2. File Station에서 프로젝트 폴더를 만듭니다. 예: `/volume1/docker/court-monitor`.
 3. Container Manager → 프로젝트 → 생성에서 그 폴더를 선택합니다. Compose 내용을 편집기에 넣거나 `docker-compose.yml`로 업로드하고 시작합니다.
-4. `http://NAS-IP:7708`로 접속합니다. 처음 설정 화면에서 관리자 비밀번호를 두 번 입력합니다. 이후에는 로그인 화면이 나옵니다.
+4. `http://NAS-IP:7708`로 접속합니다. 처음 설정 화면에서 법원 명단에 등록된 변호사 실명과 관리자 비밀번호를 입력합니다. 이후에는 로그인 화면이 나옵니다.
 5. Calendar 연동을 사용하려면 관리 화면의 **설정 → Google Calendar 연결 → 처음부터 따라 하는 상세 안내**를 엽니다. 안내 주소는 `http://NAS-IP:7708/guide/google`입니다.
 6. **공통 인증 서버 사용 → Google 계정 연결 → Google 승인 창 열기**를 누릅니다. 본인 Google 계정으로 권한을 승인하면 NAS에 **연결됨**이 표시되고 사건 전용 캘린더가 만들어집니다.
 
