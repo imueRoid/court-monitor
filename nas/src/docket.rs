@@ -34,6 +34,7 @@ struct Service {
     recipient: String,
     sent: String,
     received: String,
+    source: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct Reminder {
     pub kind: &'static str,
     pub date: NaiveDate,
     pub basis: String,
+    pub source: String,
 }
 
 pub enum JudgmentDeadline {
@@ -226,6 +228,14 @@ fn completed_delivery(row: &Value, sent: &str, content: &str) -> Option<Service>
         recipient,
         sent: sent.into(),
         received,
+        source: [content, result.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .chars()
+            .take(1000)
+            .collect(),
     })
 }
 
@@ -405,6 +415,7 @@ impl Docket {
                             "{} 도달 {} · 도달일로부터 7일 후 알림",
                             service.document, service.received
                         ),
+                        source: service.source.clone(),
                     });
                 }
             }
@@ -417,12 +428,15 @@ impl Docket {
                 && (!compact(&service.recipient).starts_with("피항소인")
                     || is_appellant(&service.recipient))
             {
-                appeal_received = Some(
-                    appeal_received.map_or(received, |earlier: NaiveDate| earlier.min(received)),
-                );
+                if appeal_received
+                    .as_ref()
+                    .is_none_or(|(earlier, _)| received < *earlier)
+                {
+                    appeal_received = Some((received, service));
+                }
             }
         }
-        if let Some((received, days)) = appeal_received.zip(period) {
+        if let Some(((received, service), days)) = appeal_received.zip(period) {
             let extended = days == 40 && extension;
             if let Some((date, holiday_verified)) =
                 appeal_due(received, days, extended).filter(|(date, _)| date >= &today)
@@ -443,6 +457,7 @@ impl Docket {
                     kind: if holiday_verified { APPEAL } else { "항소이유서 제출마감일 확인" },
                     date,
                     basis: format!("{category} · 기록접수통지 도달 {received} · {days}일{extension}{condition}{holiday_note}\n법원 송달 내역과 연장 결정에 기재된 기한을 확인하세요."),
+                    source: service.source.clone(),
                 });
             }
         }
@@ -473,10 +488,11 @@ impl Docket {
         representative: &str,
         judgment: NaiveDate,
         today: NaiveDate,
-    ) -> Option<NaiveDate> {
+    ) -> Option<(NaiveDate, Option<&Service>)> {
         let name = compact(representative);
         self.judgment_received
             .into_iter()
+            .map(|date| (date, None))
             .chain(self.deliveries.iter().filter_map(|service| {
                 let document = compact(&service.document);
                 if ["판결정본", "판결서", "판결문"]
@@ -488,13 +504,13 @@ impl Docket {
                     && (self.representative_matches(&service.recipient, &name)
                         || self.is_represented_party(&service.recipient))
                 {
-                    parsed_date(&service.received)
+                    parsed_date(&service.received).map(|date| (date, Some(service)))
                 } else {
                     None
                 }
             }))
-            .filter(|date| *date >= judgment && *date <= today)
-            .min()
+            .filter(|(date, _)| *date >= judgment && *date <= today)
+            .min_by_key(|(date, service)| (*date, service.is_none()))
     }
 }
 
@@ -553,17 +569,28 @@ pub fn judgment_deadline(
     let Some(judgment) = judgment.filter(|date| *date <= today) else {
         return JudgmentDeadline::None;
     };
-    let (trigger, label) = if civil {
-        let Some(received) = observed
+    let (trigger, label, source) = if civil {
+        let Some((received, service)) = observed
             .docket
             .as_ref()
             .and_then(|docket| docket.judgment_service(representative, judgment, today))
         else {
             return JudgmentDeadline::WaitingForService;
         };
-        (received, "판결문 송달")
+        (
+            received,
+            "판결문 송달",
+            service.map_or_else(
+                || format!("법원 당사자 정보 · 판결문 송달일 {received}"),
+                |entry| entry.source.clone(),
+            ),
+        )
     } else {
-        (judgment, "제1심 판결 선고")
+        (
+            judgment,
+            "제1심 판결 선고",
+            format!("법원 사건 정보 · 선고일자 {judgment}"),
+        )
     };
     let Some((date, holidays_verified)) =
         appeal_due(trigger, days, false).filter(|(date, _)| *date >= today)
@@ -584,6 +611,7 @@ pub fn judgment_deadline(
         },
         date,
         basis: format!("{label} {trigger} · {days}일{holiday_note}"),
+        source,
     })
 }
 

@@ -3,7 +3,7 @@ use crate::{
     court,
     diagnostics::{console, error_kind},
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
-    store::{CaseInput, CaseScope, Store},
+    store::{CaseInput, CaseScope, CaseSelector, ChangeFilter, Store},
     web::{error, same_origin, App},
 };
 use anyhow::Result;
@@ -133,6 +133,9 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/logout", post(logout))
         .route("/api/password", post(password))
         .route("/api/settings/lawyer", post(default_lawyer))
+        .route("/api/settings/hearing-gap", post(hearing_gap))
+        .route("/api/workspace", get(workspace))
+        .route("/api/workspace/changes", get(workspace_changes))
         .route("/api/cases", get(cases).post(add))
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
@@ -141,6 +144,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/cases/{id}/representative", post(case_representative))
         .route("/api/cases/{id}/active", post(active))
         .route("/api/cases/{id}/events", get(events))
+        .route("/api/cases/{id}/workspace", get(case_workspace))
         .route("/api/logs", get(logs))
         .route("/api/diagnostics", get(diagnostics))
         .route("/api/export", get(export))
@@ -349,6 +353,7 @@ async fn bootstrap(
         Ok(Json(json!({"csrf_token":app.auth.csrf(&session.0),"timezone":s.timezone.name(),"session_days":s.session_days,
             "build":app.build,"diagnostics_available":true,"google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
+            "case_workspace":true,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -362,18 +367,27 @@ struct Filter {
     scope: CaseScope,
     page: Option<usize>,
     page_size: Option<usize>,
+    case_id: Option<String>,
 }
 
 async fn cases(State(app): State<Arc<App>>, Query(q): Query<Filter>) -> Reply<Json<Value>> {
     let size = q.page_size.unwrap_or(10);
     let page = q.page.unwrap_or(1);
-    if !(1..=100).contains(&size) || page == 0 || q.q.chars().count() > 200 {
+    if !(1..=100).contains(&size)
+        || page == 0
+        || q.q.chars().count() > 200
+        || q.case_id.as_ref().is_some_and(|id| !valid_case_id(id))
+    {
         return Err(invalid("검색 조건을 확인하세요."));
     }
     Ok(Json(
         blocking(move || {
+            let selector = q
+                .case_id
+                .as_deref()
+                .map_or(CaseSelector::Search(&q.q), CaseSelector::Exact);
             app.store.page(
-                &q.q,
+                selector,
                 page,
                 size,
                 q.scope,
@@ -383,6 +397,72 @@ async fn cases(State(app): State<Arc<App>>, Query(q): Query<Filter>) -> Reply<Js
         })
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct WorkspacePages {
+    #[serde(default)]
+    conflicts: usize,
+    #[serde(default)]
+    issues: usize,
+}
+
+async fn workspace(
+    State(app): State<Arc<App>>,
+    Query(pages): Query<WorkspacePages>,
+) -> Reply<Json<Value>> {
+    if pages.conflicts > 10_000 || pages.issues > 10_000 {
+        return Err(invalid("페이지 번호를 확인하세요."));
+    }
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .workspace(app.google.configured()?, pages.conflicts, pages.issues)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceChanges {
+    #[serde(default)]
+    kind: ChangeFilter,
+    before: Option<i64>,
+}
+
+async fn workspace_changes(
+    State(app): State<Arc<App>>,
+    Query(query): Query<WorkspaceChanges>,
+) -> Reply<Json<Value>> {
+    Ok(Json(
+        blocking(move || app.store.case_changes(query.kind, query.before)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct HearingGap {
+    minutes: u32,
+}
+
+async fn hearing_gap(
+    State(app): State<Arc<App>>,
+    Json(input): Json<HearingGap>,
+) -> Reply<Json<Value>> {
+    if input.minutes > 240 {
+        return Err(invalid("법원 간 최소 간격을 0~240분으로 입력하세요."));
+    }
+    blocking(move || app.store.set_hearing_gap(input.minutes)).await?;
+    Ok(Json(json!({"minutes":input.minutes})))
+}
+
+async fn case_workspace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Reply<Json<Value>> {
+    if !valid_case_id(&id) {
+        return Err(missing());
+    }
+    blocking(move || app.store.case_workspace(&id, app.settings.timezone))
+        .await?
+        .map(Json)
+        .ok_or_else(missing)
 }
 
 fn validated(mut case: CaseInput) -> Reply<CaseInput> {
@@ -436,15 +516,15 @@ struct Delete {
     ids: Vec<String>,
 }
 
+fn valid_case_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+}
+
 async fn delete(State(app): State<Arc<App>>, Json(input): Json<Delete>) -> Reply<Json<Value>> {
-    if !(1..=10000).contains(&input.ids.len())
-        || input.ids.iter().any(|id| {
-            id.len() != 32
-                || id
-                    .bytes()
-                    .any(|ch| !(ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch)))
-        })
-    {
+    if !(1..=10000).contains(&input.ids.len()) || input.ids.iter().any(|id| !valid_case_id(id)) {
         return Err(invalid("올바른 사건 ID가 아닙니다."));
     }
     Ok(Json(

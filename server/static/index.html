@@ -4,6 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>사건 일정 관리</title><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/auth.css">
   <script src="/static/app.js" defer></script>
+  <script src="/static/workspace.js" defer></script>
   <script src="/static/update.js" defer></script>
   <script src="/static/google.js" defer></script>
 </head>
@@ -13,9 +14,8 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>스마트폰에서 변호사 이름 입력칸 옆에 저장 버튼이 표시됩니다.</li>
-      <li>설정 탭에서 기본 변호사 이름을 변경할 수 있습니다.</li>
-      <li>종료된 사건의 항소심·항고심·상고심·재항고심을 자동 등록합니다. 자동 등록된 사건에서 해당 당사자의 다른 대리인이 확인되면 조회를 종료합니다.</li>
+      <li>업무 현황에서 새 변경사항, 기일 충돌, 조회 오류와 캘린더 반영 대기를 확인할 수 있습니다.</li>
+      <li>사건 상세에서 송달·제출 기록을 골라 보고, 자동 등록된 기한의 계산 근거와 연결된 심급을 확인할 수 있습니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
@@ -40,6 +40,7 @@
     </section>
     <div id="dashboard-tabs" class="dashboard-tabs" role="tablist" aria-label="사건 일정 관리">
       <button id="dashboard-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-panel">사건 관리</button>
+      <button id="workspace-tab" type="button" role="tab" aria-selected="false" aria-controls="workspace-panel" tabindex="-1" hidden>업무 현황</button>
       <button id="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel" tabindex="-1">설정</button>
     </div>
     <div id="notice" class="notice" role="status">서버에 연결하는 중입니다.</div>
@@ -65,20 +66,75 @@
           <div id="case-list" aria-busy="true">
             <form id="search-form" class="case-filters" role="search"><label class="case-search">사건 검색<input id="case-search" type="search" placeholder="당사자명, 사건번호, 법원명, 판결 내용 등" maxlength="200" autocomplete="off"></label><button type="submit" class="secondary">검색</button><label>페이지당 표시<select id="page-size"><option value="10">10건</option><option value="20">20건</option><option value="50">50건</option></select></label></form>
             <p id="case-count" class="hint" role="status" aria-live="polite"></p>
+            <button id="clear-exact-case" type="button" class="secondary" hidden>전체 목록 보기</button>
             <div class="selection-actions"><span id="selection-count" class="hint" aria-live="polite">0건 선택</span><button id="clear-selection" class="secondary" disabled>선택 해제</button><button id="delete-selected" class="danger" disabled>선택한 사건 삭제</button></div>
             <div class="table-wrap"><table><thead><tr><th><input id="select-page" class="case-checkbox" type="checkbox" aria-label="현재 페이지 사건 모두 선택"></th><th>사건</th><th>당사자</th><th>상태</th><th aria-sort="ascending" title="차회 기일이 빠른 순 · 기일 미확인 사건은 마지막에 표시">차회 기일 ↑</th><th>최근 확인 / 다음 확인</th><th>캘린더</th><th>관리</th></tr></thead><tbody id="cases"></tbody></table></div><p id="empty" class="empty">사건을 불러오는 중입니다.</p><nav class="pagination" aria-label="사건 목록 페이지"><button id="previous-page" class="secondary" disabled>이전</button><span id="page-info" aria-live="polite">1 / 1 페이지</span><button id="next-page" class="secondary" disabled>다음</button></nav>
           </div>
         </div>
         <div id="finished-panel" role="tabpanel" aria-labelledby="finished-tab" tabindex="0" hidden></div>
       </section>
-      <section id="detail-card" class="card" hidden><div class="section-heading"><h2 id="detail-title">사건 결과</h2><span id="detail-time" class="hint"></span></div>
+      <section id="detail-card" class="card" hidden><div class="section-heading"><h2 id="detail-title" tabindex="-1">사건 결과</h2><span id="detail-time" class="hint"></span></div>
         <details id="representative-settings" hidden><summary id="representative-heading">대리인 정보</summary>
           <p id="representative-evidence" class="hint" role="status"></p>
           <form id="representative-form" class="lawyer-form"><label>변호사 실명<input id="representative-name" maxlength="100" autocomplete="off"></label><button class="secondary" type="submit" aria-label="변호사 이름 저장하고 확인">저장</button></form>
           <p id="representative-status" class="hint" role="status"></p>
         </details>
-        <dl id="detail"></dl><section id="progress-panel" hidden aria-labelledby="progress-heading"><h3 id="progress-heading">기일 사이 진행 내역</h3><p id="progress-range" class="hint"></p><p id="progress-status" class="hint" role="status"></p><ol id="progress-entries" class="progress-entries"></ol></section><p id="detail-error" class="error"></p></section>
+        <dl id="detail"></dl>
+        <section id="case-workspace-details" class="case-workspace-details" hidden aria-label="사건별 업무 정보">
+          <p id="case-workspace-status" class="hint" role="status"></p>
+          <details id="case-deadlines" hidden open><summary>기한 계산 근거</summary><ul id="case-deadline-list" class="workspace-list"></ul></details>
+          <details id="case-chain" hidden open><summary>심급별 사건 이력</summary><ul id="case-chain-list" class="workspace-list"></ul></details>
+          <details id="case-pending" hidden><summary>캘린더 반영 대기 일정</summary><ul id="case-pending-list" class="workspace-list"></ul></details>
+        </section>
+        <section id="progress-panel" hidden aria-labelledby="progress-heading">
+          <h3 id="progress-heading">진행 내역</h3>
+          <div id="progress-filters" class="workspace-controls" hidden>
+            <label for="progress-filter">기록 종류</label><select id="progress-filter"><option value="interval">기일 사이</option><option value="all">전체 진행</option><option value="delivery">송달</option><option value="filing">제출</option></select>
+            <label for="progress-search" class="workspace-search">내역 검색<input type="search" id="progress-search" placeholder="날짜 또는 문구" maxlength="100"></label>
+          </div>
+          <p id="progress-range" class="hint"></p><p id="progress-status" class="hint" role="status"></p>
+          <ol id="progress-entries" class="progress-entries"></ol>
+          <button type="button" id="progress-more" class="secondary" hidden>진행 내역 더 보기</button>
+        </section>
+        <p id="detail-error" class="error"></p>
+      </section>
       <section class="card"><div class="section-heading"><h2>최근 작업</h2><span class="hint">한국시간 기준 · 서버 재시작 후에도 조회 일정이 유지됩니다.</span></div><ul id="logs" class="logs"></ul></section>
+    </section>
+    <section id="workspace-panel" role="tabpanel" aria-labelledby="workspace-tab" tabindex="0" hidden>
+      <section class="card" aria-label="업무 현황">
+        <div class="section-heading workspace-heading">
+          <div class="dashboard-tabs" role="tablist" aria-label="업무 현황">
+            <button type="button" id="changes-tab" role="tab" aria-selected="true" aria-controls="changes-panel">변경사항</button>
+            <button type="button" id="conflicts-tab" role="tab" aria-selected="false" aria-controls="conflicts-panel" tabindex="-1">기일 충돌</button>
+            <button type="button" id="issues-tab" role="tab" aria-selected="false" aria-controls="issues-panel" tabindex="-1">오류·반영 대기</button>
+          </div>
+          <button type="button" id="reload-workspace" class="secondary">새로고침</button>
+        </div>
+        <p id="workspace-status" class="hint" role="status"></p>
+        <section id="changes-panel" role="tabpanel" aria-labelledby="changes-tab" tabindex="0">
+          <div class="workspace-controls"><label for="change-filter">변경 유형</label>
+            <select id="change-filter"><option value="all">전체</option><option value="hearing">기일</option><option value="delivery">송달</option><option value="filing">제출</option><option value="result">주문·상소·확정</option></select>
+          </div>
+          <ul id="change-list" class="workspace-list"></ul>
+          <button type="button" id="changes-more" class="secondary" hidden>이전 변경사항 보기</button>
+        </section>
+        <section id="conflicts-panel" role="tabpanel" aria-labelledby="conflicts-tab" tabindex="0" hidden>
+          <p class="hint" id="conflict-hint"></p>
+          <form id="hearing-gap-form" class="workspace-controls">
+            <label for="hearing-gap">다른 법원 기일 사이 최소 간격(분)</label>
+            <input type="number" id="hearing-gap" min="0" max="240" step="1" required>
+            <button type="submit" class="secondary">저장</button>
+          </form>
+          <p id="hearing-gap-status" class="hint" role="status"></p>
+          <ul id="conflict-list" class="workspace-list"></ul>
+          <nav id="conflict-pagination" class="pagination" aria-label="기일 충돌 페이지" hidden><button type="button" id="conflicts-prev" class="secondary">이전</button><span id="conflicts-page"></span><button type="button" id="conflicts-next" class="secondary">다음</button></nav>
+        </section>
+        <section id="issues-panel" role="tabpanel" aria-labelledby="issues-tab" tabindex="0" hidden>
+          <p id="issues-calendar-status" class="hint"></p>
+          <ul id="issue-list" class="workspace-list"></ul>
+          <nav id="issue-pagination" class="pagination" aria-label="오류·반영 대기 페이지" hidden><button type="button" id="issues-prev" class="secondary">이전</button><span id="issues-page"></span><button type="button" id="issues-next" class="secondary">다음</button></nav>
+        </section>
+      </section>
     </section>
     <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" tabindex="0" hidden>
       <section class="card" id="default-lawyer-card" hidden aria-labelledby="default-lawyer-heading">

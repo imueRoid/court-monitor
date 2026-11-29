@@ -126,6 +126,7 @@ class NativeNasTests(unittest.TestCase):
                 self.assertIn('<dialog id="changelog"', dashboard)
                 self.assertEqual(requests.get(base + "/api/update", timeout=2).status_code, 401)
                 self.assertEqual(requests.get(base + "/api/diagnostics", timeout=2).status_code, 401)
+                self.assertEqual(requests.get(base + "/api/workspace/changes", timeout=2).status_code, 401)
                 bootstrap = session.get(base + "/api/bootstrap", timeout=2).json()
                 self.assertTrue(bootstrap["diagnostics_available"])
                 self.assertEqual(bootstrap["csrf_token"], legacy_auth.csrf_token(legacy_session))
@@ -144,6 +145,19 @@ class NativeNasTests(unittest.TestCase):
                     "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
                     "token_uri": "https://oauth2.googleapis.com/token"})
                 headers = {"X-CSRF-Token": bootstrap["csrf_token"], "Origin": base}
+                self.assertTrue(bootstrap["case_workspace"])
+                self.assertEqual(session.get(base + "/api/workspace", timeout=2).json()["gap_minutes"], 60)
+                gap_url = base + "/api/settings/hearing-gap"
+                self.assertEqual(session.post(gap_url, json={"minutes": 75}, timeout=2).status_code, 403)
+                self.assertEqual(session.post(gap_url, headers=headers, json={"minutes": 241}, timeout=2).status_code, 422)
+                self.assertEqual(session.post(gap_url, headers=headers, json={"minutes": 75}, timeout=2).json()["minutes"], 75)
+                self.assertEqual(session.get(base + "/api/workspace", timeout=2).json()["gap_minutes"], 75)
+                self.assertEqual(session.get(base + "/api/workspace/changes?kind=delivery", timeout=2).json()["items"], [])
+                detail = session.get(f"{base}/api/cases/{key}/workspace", timeout=2).json()
+                self.assertEqual(detail["chain"][0]["case"]["id"], key)
+                self.assertEqual(detail["deadlines"], [])
+                exact = session.get(base + "/api/cases", params={"case_id": key, "scope": "ongoing"}, timeout=2)
+                self.assertEqual([row["id"] for row in exact.json()["cases"]], [key])
                 lawyer_url = base + "/api/settings/lawyer"
                 self.assertEqual(session.post(lawyer_url, json={"name":"가상변호사"},
                     timeout=2).status_code, 403)

@@ -785,6 +785,7 @@ fn snapshot(
                 day: day.clone(),
                 content,
                 result: result.clone(),
+                action: plain(&row["progCttDvs"]),
             });
         }
         if let Some(m) = HEARING.captures(&text) {

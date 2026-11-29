@@ -14,6 +14,7 @@ pub mod docket;
 pub const UNKNOWN: &str = "확인되지 않음";
 pub const UNKNOWN_APPEAL: &str = "제기 내역 확인되지 않음";
 pub const NO_APPEAL: &str = "제기 내역 없음";
+pub const CALENDAR_HEARING_MINUTES: i64 = 30;
 
 pub fn terminal_result(text: &str) -> Option<&str> {
     let (label, result) = text.split_once([':', '：'])?;
@@ -87,8 +88,28 @@ pub struct Progress {
     pub day: String,
     pub content: String,
     pub result: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action: String,
 }
 
+impl Progress {
+    pub fn document_action(&self) -> Option<&'static str> {
+        let text: String = self.content.split_whitespace().collect();
+        if matches!(self.action.as_str(), "4" | "9") {
+            Some("delivery")
+        } else if self.action == "3"
+            || ["제출", "접수", "제출함", "접수됨"]
+                .iter()
+                .any(|word| text.ends_with(word))
+        {
+            Some("filing")
+        } else if text.ends_with("송달") {
+            Some("delivery")
+        } else {
+            None
+        }
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Observation {
@@ -756,7 +777,7 @@ pub fn event_payload(
         let timezone = zone.name();
         (
             json!({"dateTime":start.to_rfc3339(),"timeZone":timezone}),
-            json!({"dateTime":(start + Duration::minutes(30)).to_rfc3339(),"timeZone":timezone}),
+            json!({"dateTime":(start + Duration::minutes(CALENDAR_HEARING_MINUTES)).to_rfc3339(),"timeZone":timezone}),
         )
     };
     Some(

@@ -13,11 +13,20 @@ CREATE TABLE IF NOT EXISTS events (
     hearing TEXT NOT NULL, start_ts REAL NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL,
     synced_hash TEXT NOT NULL DEFAULT '', synced_at REAL, next_sync REAL NOT NULL,
     last_error TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
-    lease_until REAL NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '',
+    lease_until REAL NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', reminder_source TEXT NOT NULL DEFAULT '',
     UNIQUE(case_id, signature));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, at REAL NOT NULL,
     level TEXT NOT NULL, message TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS case_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    detected_at REAL NOT NULL, kind TEXT NOT NULL, before_text TEXT NOT NULL, after_text TEXT NOT NULL,
+    source_key TEXT, UNIQUE(case_id, kind, source_key));
+CREATE TABLE IF NOT EXISTS case_links (
+    parent_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    child_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    PRIMARY KEY(parent_id, child_id), CHECK(parent_id != child_id));
+CREATE INDEX IF NOT EXISTS case_links_child ON case_links(child_id);
 CREATE INDEX IF NOT EXISTS cases_due ON cases(next_check);
 CREATE INDEX IF NOT EXISTS events_due ON events(next_sync);
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, created REAL NOT NULL, expires REAL NOT NULL);

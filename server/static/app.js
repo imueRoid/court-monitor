@@ -1,8 +1,9 @@
 "use strict";
-const state = {csrf:"", courts:[], cases:[], selected:null, checked:new Set(), deleting:false, config:null, calendarConfigured:null, scope:"ongoing", scopeLoading:true, scopeTotal:0, query:"", page:1, pageSize:10, pages:1, total:0, metrics:{}, request:0, detailRequests:new Map(), detailErrors:new Map()};
+const state = {csrf:"", courts:[], cases:[], selected:null, exactCase:null, checked:new Set(), deleting:false, config:null, calendarConfigured:null, scope:"ongoing", scopeLoading:true, scopeTotal:0, query:"", page:1, pageSize:10, pages:1, total:0, metrics:{}, request:0, detailRequests:new Map(), detailErrors:new Map()};
 const $ = id => document.getElementById(id);
 const detailCard = $("detail-card");
 const dashboardTab = $("dashboard-tab");
+const workspaceTab = $("workspace-tab");
 const settingsTab = $("settings-tab");
 const finishedTab = $("finished-tab");
 let activeDashboardTab = dashboardTab;
@@ -26,22 +27,24 @@ function placeGoogleCard() {
 }
 
 function bindTabs(tabs, onSelect) {
-  function select(tab) {
+  function select(tab, options) {
     for (const item of tabs) {
       const selected = item === tab;
       item.setAttribute("aria-selected", String(selected));
       item.tabIndex = selected ? 0 : -1;
       $(item.getAttribute("aria-controls")).hidden = !selected;
     }
-    onSelect(tab);
+    onSelect(tab, options);
   }
-  for (const [index, tab] of tabs.entries()) {
+  for (const tab of tabs) {
     tab.addEventListener("click", () => select(tab));
     tab.addEventListener("keydown", event => {
+      const visible = tabs.filter(item => !item.hidden);
+      const index = visible.indexOf(tab);
       const destination = {
-        ArrowLeft: tabs.at(index - 1),
-        ArrowRight: tabs[(index + 1) % tabs.length],
-        Home: tabs[0], End: tabs.at(-1),
+        ArrowLeft: visible.at(index - 1),
+        ArrowRight: visible[(index + 1) % visible.length],
+        Home: visible[0], End: visible.at(-1),
       }[event.key];
       if (!destination) return;
       event.preventDefault();
@@ -52,23 +55,24 @@ function bindTabs(tabs, onSelect) {
   return select;
 }
 
-function selectCaseTab(tab) {
+function selectCaseTab(tab, {load = true} = {}) {
   const scope = tab === finishedTab ? "finished" : "ongoing";
   if (scope === state.scope) return;
   clearTimeout(searchTimer);
   state.checked.clear();
-  Object.assign(state,{scope,scopeLoading:true,scopeTotal:0,query:"",cases:[],selected:null,page:1,pages:1,total:0});
+  Object.assign(state,{scope,scopeLoading:true,scopeTotal:0,query:"",cases:[],selected:null,exactCase:null,page:1,pages:1,total:0});
   $("case-search").value = "";
   $(tab.getAttribute("aria-controls")).append($("case-list"));
   renderCases();
-  if(state.config)reload().catch(error=>notice(error.message,true));
+  if(load && state.config)reload().catch(error=>notice(error.message,true));
 }
 
-const selectDashboardTab = bindTabs([dashboardTab, settingsTab], tab => {
+const selectDashboardTab = bindTabs([dashboardTab, workspaceTab, settingsTab], tab => {
   activeDashboardTab = tab;
   placeGoogleCard();
+  if (tab === workspaceTab) void reloadWorkspace();
 });
-bindTabs([$("ongoing-tab"), finishedTab], selectCaseTab);
+const selectCaseViewTab = bindTabs([$("ongoing-tab"), finishedTab], selectCaseTab);
 const googleResult = new URLSearchParams(location.search).get("google");
 if (["error", "cancelled"].includes(googleResult)) selectDashboardTab(settingsTab);
 
@@ -124,12 +128,13 @@ function hearingText(hearing) {
 function renderCases(){
   const table=$("cases");
   const focusedCase=document.activeElement?.classList.contains("case-link")?document.activeElement.dataset.caseId:null;
+  const focusedDetail=detailCard.contains(document.activeElement)?document.activeElement:null;
   detailCard.remove();
   table.replaceChildren();
   if(!state.cases.some(row=>row.id===state.selected))state.selected=null;
   $("case-list").setAttribute("aria-busy",String(state.scopeLoading));
   $("empty").hidden=state.cases.length>0;
-  $("empty").textContent=state.scopeLoading?"사건을 불러오는 중입니다.":state.query?"검색 결과가 없습니다. 다른 검색어를 입력해 주세요.":
+  $("empty").textContent=state.scopeLoading?"사건을 불러오는 중입니다.":state.exactCase?"현재 목록에서 이 사건을 찾을 수 없습니다.":state.query?"검색 결과가 없습니다. 다른 검색어를 입력해 주세요.":
     state.scope==="finished"?"종료된 사건이 없습니다.":"진행 중인 사건이 없습니다.";
   $("total").textContent=state.metrics.ongoing||0;
   for(const key of ["monitoring","waiting","pending"])$(key).textContent=state.metrics[key]||0;
@@ -138,6 +143,7 @@ function renderCases(){
   $("page-info").textContent=`${state.page} / ${state.pages} 페이지`;
   $("previous-page").disabled=state.page<=1;
   $("next-page").disabled=state.page>=state.pages;
+  $("clear-exact-case").hidden=!state.exactCase;
   renderSelection();
   for(const row of state.cases){
     const expanded=state.selected===row.id;
@@ -177,6 +183,7 @@ function renderCases(){
       const cell=node("td");cell.colSpan=8;
       cell.append(detailCard);detailRow.append(cell);table.append(detailRow);
       renderDetail(row);
+      if (focusedDetail && !focusedDetail.hidden) focusedDetail.focus({preventScroll:true});
     }
     if(focusedCase===row.id)link.focus({preventScroll:true});
   }
@@ -211,7 +218,7 @@ $("delete-selected").addEventListener("click",async()=>{
   finally{state.deleting=false;renderSelection();for(const checkbox of document.querySelectorAll("#cases .case-checkbox"))checkbox.disabled=false;}
 });
 function renderDetail(row) {
-  renderProgress(row);
+  renderCaseProgress(row);
   detailCard.hidden = false;
   $("detail-title").textContent = `${row.court} ${row.case_number} · ${row.party}`;
   const representative = $("representative-settings");
@@ -260,23 +267,7 @@ function renderDetail(row) {
   }
   const requestError = stage === "decided" ? state.detailErrors.get(row.id) : "";
   $("detail-error").textContent = [requestError, row.last_error, row.calendar_error, ...(row.observed?.warnings || [])].filter(Boolean).join("\n");
-}
-function renderProgress(row){
-  $("progress-panel").hidden=!row.show_progress;
-  if(!row.show_progress)return;
-  const interval=row.progress_interval||{};
-  const hearing=h=>h?hearingText(h):"미정";
-  $("progress-range").textContent=(interval.previous?"지난 기일: "+hearing(interval.previous)+"부터":"최초 진행 내역부터")+" → "+(interval.next?"다음 기일: "+hearing(interval.next)+" 이전 (다음 기일 당일 제외)":"현재까지 ("+interval.through+")");
-  if(row.observed?.cancelled_verdict_days?.length)$("progress-range").textContent+=" · 취소·변경되었거나 이후 공판·변론이 확인된 기존 선고기일은 제외했습니다.";
-  const entries=interval.entries||[];
-  $("progress-status").textContent=state.detailErrors.get(row.id)||(row.refresh_pending?"최신 진행 내역을 조회하고 있습니다. 저장된 내역을 먼저 표시합니다.":!("progress" in (row.observed||{}))?"진행 내역을 아직 불러오지 못했습니다.":entries.length?entries.length+"건 · 최신순":"이 구간에 확인된 진행 내역이 없습니다.");
-  $("progress-entries").replaceChildren();
-  for(const entry of entries){
-    const item=node("li");
-    item.append(node("time",entry.day),node("div",entry.content||"진행 결과"));
-    if(entry.result)item.append(node("div","결과: "+entry.result,"progress-result"));
-    $("progress-entries").append(item);
-  }
+  renderCaseWorkspace(row);
 }
 async function refreshDetail(row){
   if(row.state==="other_counsel")return;
@@ -308,6 +299,7 @@ async function pollCases() {
 async function fetchCases(){
   const request=++state.request;
   const params=new URLSearchParams({scope:state.scope,q:state.query,page:state.page,page_size:state.pageSize});
+  if(state.exactCase)params.set("case_id",state.exactCase);
   const signal = AbortSignal.timeout(30_000);
   let data,logData;
   try{[data,logData]=await Promise.all([api(`/cases?${params}`, undefined, signal),api("/logs", undefined, signal)]);}
@@ -331,7 +323,8 @@ async function fetchCases(){
   if(!data.calendar_configured)notice("Google Calendar가 아직 연결되지 않았습니다. 계정을 연결하면 대기 중인 일정을 반영합니다.",true);
   else notice("자동 확인 중 · 한국시간 09시·11시·14시·17시 · 법원에서 확정일이 확인되면 자동 종료");
 }
-function searchCases(){clearTimeout(searchTimer);state.query=$("case-search").value.trim();state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));}
+function searchCases(){clearTimeout(searchTimer);state.exactCase=null;state.query=$("case-search").value.trim();state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));}
+$("clear-exact-case").addEventListener("click",searchCases);
 $("search-form").addEventListener("submit",event=>{event.preventDefault();searchCases();});
 $("case-search").addEventListener("input",event=>{clearTimeout(searchTimer);if(!event.isComposing)searchTimer=setTimeout(searchCases,300);});
 $("case-search").addEventListener("compositionend",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(searchCases,300);});
@@ -404,6 +397,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   try {
     const config = await api("/bootstrap");
     state.config = config;
+    workspaceTab.hidden = !config.case_workspace;
     state.csrf = config.csrf_token;
     setCalendarConfigured(config.calendar_configured);
     $("diagnostics-card").hidden = !config.diagnostics_available;

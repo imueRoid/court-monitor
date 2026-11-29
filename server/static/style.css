@@ -58,3 +58,27 @@
 .metrics strong{color:#184d49;font-size:clamp(1.2rem,4.7vw,1.65rem);line-height:1.15;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 
 #diagnostics-log{max-height:22rem;overflow:auto;background:#f3f6f8;border:1px solid #dfe7eb;border-radius:6px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+
+#dashboard-tabs,.workspace-heading .dashboard-tabs{flex-wrap:wrap}
+.workspace-heading{gap:12px;flex-wrap:wrap}
+.workspace-heading .dashboard-tabs{margin:0}
+.workspace-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 0 12px}
+.workspace-controls select,.workspace-controls input{font:inherit;margin:0}
+.workspace-controls input[type=number]{width:78px;padding:8px}
+.workspace-controls .workspace-search{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.workspace-search input{width:min(200px,100%);padding:8px}
+.workspace-list{padding:0;margin:4px 0 14px;list-style:none;display:grid;gap:8px}
+.workspace-list>li{padding:14px;border:1px solid #dfe7eb;border-radius:8px;overflow-wrap:anywhere}
+.workspace-list .workspace-empty{color:#62747e;border-style:dashed}
+.workspace-item-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;margin-bottom:4px}
+.workspace-item-heading time{color:#60747e;font-size:12px}
+.workspace-case-link{border:0;background:none;color:#185d78;text-decoration:underline;text-underline-offset:2px;padding:3px 0;text-align:left;overflow-wrap:anywhere}
+.workspace-list p{margin:5px 0}
+.workspace-record,.workspace-previous{white-space:pre-wrap}
+.workspace-previous{color:#60747e}
+.workspace-appointment{margin-top:8px;padding-left:10px;border-left:2px solid #d5e5df}
+.case-workspace-details details{border-bottom:1px solid #e9eff2;padding:8px 0}
+.case-workspace-details summary{cursor:pointer;font-weight:700}
+.case-workspace-details .badge{margin-left:6px}
+#clear-exact-case,#progress-more{margin-bottom:10px}
+@media(max-width:540px){.workspace-controls{align-items:flex-start}.workspace-controls .workspace-search{flex-basis:100%}.workspace-controls .workspace-search input{flex:1;min-width:0;font-size:16px}}
