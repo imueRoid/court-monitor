@@ -629,6 +629,7 @@ fn snapshot(
     current: &str,
     party: &str,
     lawyer_name: &str,
+    tracked_party: &str,
     warnings: Vec<String>,
 ) -> Observation {
     static HEARING: LazyLock<Regex> = LazyLock::new(|| {
@@ -636,8 +637,17 @@ fn snapshot(
     });
     let category = category(current, task);
     let lookup_role = party_role(party, category, data);
-    let party_attorneys =
-        domain::docket::counsel::party_attorneys(data, party, &lookup_role, category == "형사");
+    let tracked_role = if tracked_party == party {
+        lookup_role.clone()
+    } else {
+        party_role(tracked_party, category, data)
+    };
+    let party_attorneys = domain::docket::counsel::party_attorneys(
+        data,
+        tracked_party,
+        &tracked_role,
+        category == "형사",
+    );
     let counsel = domain::docket::counsel::identify(
         data,
         lawyer_name,
@@ -651,25 +661,6 @@ fn snapshot(
     let role = counsel
         .as_ref()
         .map_or(lookup_role.as_str(), |counsel| counsel.role.as_str());
-    let higher_case_party = match &counsel {
-        None => Some(party.to_owned()),
-        Some(counsel)
-            if counsel.client.chars().count() >= 2
-                && !counsel.client.chars().any(|c| "○●□*＊".contains(c)) =>
-        {
-            Some(counsel.client.clone())
-        }
-        Some(counsel)
-            if counsel.role == lookup_role
-                && name_matches_mask(
-                    &qualified_name(&json!(counsel.client)),
-                    &qualified_name(&json!(party)),
-                ) =>
-        {
-            Some(party.to_owned())
-        }
-        Some(_) => None,
-    };
     let (mut docket, opponent_filings) =
         domain::docket::Docket::observe(data, progress, client, role, category);
     if let Some(counsel) = &counsel {
@@ -689,7 +680,6 @@ fn snapshot(
         counsel,
         party_attorneys,
         higher_cases: higher_cases(data, progress, current, kinds),
-        higher_case_party,
         ..Default::default()
     };
     for basic in
@@ -1064,6 +1054,7 @@ impl Court {
         number: &str,
         party: &str,
         lawyer_name: &str,
+        tracked_party: &str,
     ) -> Result<Observation> {
         let parts = CASE.captures(number).context("사건번호를 확인하세요.")?;
         let (_year, kind, serial) = (&parts[1], &parts[2], &parts[3]);
@@ -1104,6 +1095,7 @@ impl Court {
                         number,
                         party,
                         lawyer_name,
+                        tracked_party,
                         warnings,
                     );
                     observed.higher_cases = std::mem::take(&mut observed.higher_cases)
@@ -1272,7 +1264,8 @@ mod tests {
                 {"btprtNm":"가상피고","btprtDvsNm":"피고"}
             ],
             "dlt_agntCttLst":[{"agntDvsNm":"피고 소송대리인",
-                "agntNm":"법무법인 예시 (담당변호사: 김가상, 박가상)"}]
+                "agntNm":"법무법인 예시 (담당변호사: 김가상, 박가상)"},
+                {"agntDvsNm":"원고 소송대리인","agntNm":"류가상"}]
         });
         let progress = json!({"dlt_csProgCtt":[
             {"progYmd":"20261124","progCtt":"원고 소송대리인 김가상에게 보정명령 송달","progRslt":"2026.11.25 도달"},
@@ -1289,11 +1282,16 @@ mod tests {
                 "2026가단10",
                 "가상원고",
                 name,
+                "가상피고",
                 Vec::new(),
             )
         };
         let observed = read("김가상");
         assert_eq!(observed.counsel.as_ref().unwrap().client, "가상피고");
+        assert_eq!(
+            observed.party_attorneys,
+            Some(["김가상".into(), "박가상".into()].into())
+        );
         assert_eq!(observed.opponent_filings, ["2026-11-26".into()].into());
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
         let reminders = observed
@@ -1316,7 +1314,9 @@ mod tests {
         party: &str,
         warnings: Vec<String>,
     ) -> Observation {
-        super::snapshot(data, progress, kinds, task, current, party, "", warnings)
+        super::snapshot(
+            data, progress, kinds, task, current, party, "", party, warnings,
+        )
     }
 
     #[test]

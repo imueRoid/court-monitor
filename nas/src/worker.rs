@@ -52,7 +52,13 @@ impl Worker {
         let result = match self.client().await {
             Ok(client) => {
                 client
-                    .lookup(&job.court, &job.number, &job.party, &job.lawyer_name)
+                    .lookup(
+                        &job.court,
+                        &job.number,
+                        &job.party,
+                        &job.lawyer_name,
+                        &job.tracked_party,
+                    )
                     .await
             }
             Err(err) => Err(err),
