@@ -107,6 +107,7 @@ pub struct Observation {
     pub docket: Option<docket::Docket>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub opponent_filings: BTreeSet<String>,
+    pub awaiting_judgment_service: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -189,13 +190,20 @@ impl Observation {
         has_order(self.text("판결 주문"))
     }
 
+    pub fn finalized(&self) -> bool {
+        let finality = self.text("확정 여부");
+        finality.starts_with("확정됨") && !day(finality).is_empty()
+    }
+
     pub fn text(&self, field: &str) -> &str {
         self.summary.get(field).map(String::as_str).unwrap_or("")
     }
 
     pub fn retain_judgment(&mut self, previous: &Self) {
         // Later court responses may omit the row that cancelled a scheduled verdict.
-        if !previous.cancelled_verdict_days.is_subset(&self.cancelled_verdict_days)
+        if !previous
+            .cancelled_verdict_days
+            .is_subset(&self.cancelled_verdict_days)
             || self.no_hearing_cancelled_through < previous.no_hearing_cancelled_through
         {
             self.cancelled_verdict_days
@@ -314,7 +322,10 @@ impl Observation {
             }
         }
         let confirmed_day = self.order().then(|| day(self.text("선고일자")));
-        let cutoff = self.cancelled_verdict_days.last().map_or("", String::as_str);
+        let cutoff = self
+            .cancelled_verdict_days
+            .last()
+            .map_or("", String::as_str);
         self.hearings.retain(|h| {
             h.kind != "선고"
                 || h.day.as_str() > cutoff
@@ -560,6 +571,32 @@ pub fn tomorrow(now: DateTime<Tz>, hour: u32) -> DateTime<Tz> {
     at_hour(now + Duration::days(1), hour)
 }
 
+const REGULAR_HOURS: [u32; 4] = [9, 11, 14, 17];
+
+pub fn next_regular_check(now: DateTime<Tz>) -> DateTime<Tz> {
+    let seoul = now.with_timezone(&chrono_tz::Asia::Seoul);
+    REGULAR_HOURS
+        .into_iter()
+        .map(|hour| at_hour(seoul, hour))
+        .find(|due| *due > seoul)
+        .unwrap_or_else(|| tomorrow(seoul, REGULAR_HOURS[0]))
+        .with_timezone(&now.timezone())
+}
+
+pub fn regular_check_due(at: f64) -> bool {
+    let seoul = local(at, chrono_tz::Asia::Seoul);
+    REGULAR_HOURS.contains(&seoul.hour()) && stamp(at_hour(seoul, seoul.hour())) == at
+}
+
+pub fn reserve_regular_checks(now: DateTime<Tz>, count: u32, limit: u32) -> bool {
+    let seoul = now.with_timezone(&chrono_tz::Asia::Seoul);
+    let remaining = REGULAR_HOURS
+        .iter()
+        .filter(|&&hour| at_hour(seoul, hour) > seoul)
+        .count();
+    count.saturating_add(remaining as u32) >= limit.max(REGULAR_HOURS.len() as u32)
+}
+
 pub struct Schedule {
     pub state: &'static str,
     pub next: Option<f64>,
@@ -583,8 +620,9 @@ pub fn schedule(
     } else {
         0
     };
+    let regular = next_regular_check(now);
     let (state, next) = if o.order() {
-        ("done", None)
+        ("done", (!o.finalized()).then(|| stamp(regular)))
     } else {
         let start = at_hour(now, s.watch_start_hour);
         let end = at_hour(now, s.watch_end_hour);
@@ -600,16 +638,18 @@ pub fn schedule(
             if now >= first {
                 count = count.saturating_add(1);
             }
-            let due = if now < first && first < end {
+            let due = if reserve_regular_checks(now, count, s.verdict_checks_per_day) {
+                regular
+            } else if now < first && first < end {
                 first
             } else if now < end && count < s.verdict_checks_per_day {
                 (now + Duration::minutes(s.verdict_retry_minutes)).min(end)
             } else {
                 tomorrow(now, s.watch_start_hour)
             };
-            ("awaiting_order", Some(stamp(due)))
+            ("awaiting_order", Some(stamp(due.min(regular))))
         } else {
-            let mut due = now + Duration::hours(s.base_poll_hours);
+            let mut due = (now + Duration::hours(s.base_poll_hours)).min(regular);
             for time in o.hearings.iter().filter_map(|h| h.moment(now.timezone())) {
                 let candidate = time + Duration::minutes(s.hearing_delay_minutes);
                 if candidate > now {

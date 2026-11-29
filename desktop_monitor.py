@@ -100,7 +100,9 @@ class MonitorApp(tk.Tk):
         heading = ttk.Frame(outer)
         heading.pack(anchor="w")
         ttk.Label(heading, text="사건 일정 관리", font=("맑은 고딕", 22, "bold")).pack(side="left")
-        ttk.Button(heading, text=f"v{VERSION}", command=self._show_changelog).pack(
+        tk.Button(heading, text=f"v{VERSION}", font=("맑은 고딕", 10),
+                  command=self._show_changelog, relief="flat", borderwidth=0,
+                  padx=3, pady=1, takefocus=True).pack(
             side="left", anchor="s", padx=(8, 0), pady=(0, 3)
         )
         ttk.Label(outer, text="PC에서 사건을 확인하고 Google Calendar에 기일과 선고 결과를 반영합니다.").pack(anchor="w", pady=(4, 12))
@@ -270,8 +272,9 @@ class MonitorApp(tk.Tk):
     def _show_changelog(self):
         messagebox.showinfo(
             f"v{VERSION} 변경 내역",
-            "• 프로그램 이름 옆 버전 번호를 눌러 변경 내역을 열 수 있습니다.\n\n"
-            "NAS 웹 버전에는 보정명령·보정권고, 상대방 서류 메모, 항소이유서 일정이 추가되었습니다.",
+            "• 프로그램 이름 옆 버전 번호를 눌러 변경 내역을 열 수 있습니다.\n"
+            "• 활성 사건을 한국시간 09시·11시·14시·17시에 조회하고, 확정일을 확인하면 자동 조회를 종료합니다.\n\n"
+            "NAS 웹 버전에는 보정명령·보정권고, 상대방 서류 메모, 항소 제기 및 항소이유서 일정이 추가되었습니다.",
             parent=self,
         )
 
@@ -373,7 +376,7 @@ class MonitorApp(tk.Tk):
         self.selected = selection[0]
         row = self.records[self.selected]
         lines = [f"{row['court']} {row['case_number']} · {row['party']}", ""]
-        for key in ("판결 주문", "선고일자", "상소제기 여부", "상소사건번호"):
+        for key in ("판결 주문", "선고일자", "상소제기 여부", "상소사건번호", "확정 여부"):
             lines.append(f"{key}: {row['observed'].get('summary', {}).get(key) or '확인되지 않음'}")
         errors = [row["last_error"], row["calendar_error"], *(row["observed"].get("warnings", []))]
         lines.extend(item for item in errors if item)

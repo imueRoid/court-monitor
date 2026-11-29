@@ -160,7 +160,7 @@ class DomainTests(unittest.TestCase):
         settings = Settings()
         plan = schedule(settings, moment(), observed(), {"verdict_count": 7, "verdict_count_day": "2026-11-24"})
         self.assertEqual(plan["verdict_count"], 8)
-        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(9, 25))
+        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(14))
         restarted = schedule(settings, moment(9, 25), observed(), plan)
         self.assertEqual(restarted["verdict_count"], 1)
         self.assertEqual(datetime.fromtimestamp(restarted["next_check"], ZONE), moment(9, 25) + timedelta(minutes=30))
@@ -168,16 +168,36 @@ class DomainTests(unittest.TestCase):
     def test_before_scheduled_verdict_waits_until_hearing_plus_delay(self):
         plan = schedule(Settings(), moment(8), observed(clock="14:00"), {})
         self.assertEqual(plan["verdict_count"], 0)
-        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(14) + timedelta(minutes=30))
+        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(9))
 
-    def test_confirmed_order_stops_court_polling(self):
-        plan = schedule(Settings(), moment(), observed(order="원고승"), {})
+    def test_confirmed_finality_stops_court_polling_after_four_regular_checks(self):
+        data = observed(order="원고승")
+        for hour, following in ((9, 11), (11, 14), (14, 17)):
+            plan = schedule(Settings(), moment(hour), data, {})
+            self.assertEqual(plan["state"], "done")
+            self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(following))
+        self.assertEqual(datetime.fromtimestamp(schedule(Settings(), moment(17), data, {})["next_check"], ZONE),
+                         moment(9) + timedelta(days=1))
+        data["summary"]["확정 여부"] = "확정됨 (2026.11.24)"
+        plan = schedule(Settings(), moment(), data, {})
         self.assertEqual(plan["state"], "done")
         self.assertIsNone(plan["next_check"])
 
     def test_future_hearing_and_baseline(self):
         plan = schedule(Settings(), moment(), observed(kind="변론", day="2026-11-26"), {})
-        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment() + timedelta(hours=24))
+        self.assertEqual(datetime.fromtimestamp(plan["next_check"], ZONE), moment(14))
+
+    def test_snapshot_reads_finality_for_the_registered_party(self):
+        result = {"query": {"party": "김가상"}, "general": {"data": {
+            "dma_csBasCtt": {"btprtUltmtThrstCtt": "징역 1년", "btprtUltmtYmd": "20260103"},
+            "dlt_acsCttLst": [
+                {"btprtNm": "김가상", "btprtCfmtnYmdView": "2026.01.31"},
+                {"btprtNm": "이가상", "btprtCfmtnYmdView": ""},
+            ],
+        }}}
+        self.assertEqual(snapshot(result)["summary"]["확정 여부"], "확정됨 (2026.01.31)")
+        result["query"]["party"] = "이가상"
+        self.assertNotIn("확정 여부", snapshot(result)["summary"])
 
     def test_next_day_hearing_is_added_after_today_hearing(self):
         data = observed(kind="변론", clock="09:00")

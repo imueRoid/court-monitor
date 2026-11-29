@@ -77,6 +77,10 @@ class Worker:
         return did_work
 
     def run(self):
+        try:
+            self.store.initialize_regular_polling()
+        except Exception:
+            logger.exception("기존 사건의 자동 조회 일정을 갱신하지 못했습니다.")
         # 목록 준비 실패가 웹 관리 화면까지 중단시키지 않게 한다.
         try:
             self._client()

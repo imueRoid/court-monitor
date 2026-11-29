@@ -79,6 +79,9 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(version.cget("text"), f"v{VERSION}")
         self.assertLess(Font(root=self.app, font=version.cget("font")).cget("size"),
                         Font(root=self.app, font=title.cget("font")).cget("size"))
+        with patch("desktop_monitor.messagebox.showinfo") as show:
+            version.invoke()
+        self.assertIn(f"v{VERSION}", show.call_args.args[0])
 
     def test_close_hides_only_when_background_enabled_and_tray_available(self):
         self.app.tray = Mock()

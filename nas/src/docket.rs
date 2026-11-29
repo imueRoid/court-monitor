@@ -1,4 +1,7 @@
-use crate::{court::plain, domain::day};
+use crate::{
+    court::plain,
+    domain::{day, Observation},
+};
 use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
 use regex::Regex;
 use serde_json::Value;
@@ -7,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const CORRECTION: &str = "보정명령 제출";
 pub const APPEAL: &str = "항소이유서 제출마감일";
+const FILE_APPEAL: &str = "항소 제기 마감일";
 
 #[derive(Clone, Debug, Default)]
 pub struct Docket {
@@ -18,6 +22,7 @@ pub struct Docket {
     multiple_parties: bool,
     deliveries: Vec<Service>,
     extension: bool,
+    judgment_received: Option<NaiveDate>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +39,12 @@ pub struct Reminder {
     pub kind: &'static str,
     pub date: NaiveDate,
     pub basis: String,
+}
+
+pub enum JudgmentDeadline {
+    None,
+    WaitingForService,
+    Scheduled(Reminder),
 }
 
 fn rows(data: &Value) -> impl Iterator<Item = &Value> {
@@ -98,16 +109,18 @@ fn is_appellant(text: &str) -> bool {
 }
 
 fn case_appeal(number: &str, category: &str) -> Option<u64> {
-    let kind: String = number
-        .chars()
-        .skip(4)
-        .take_while(|c| !c.is_ascii_digit())
-        .collect();
-    match (category, kind.as_str()) {
+    match (category, case_kind(number)) {
         ("형사", "노") => Some(20),
         ("민사", "나") => Some(40),
         _ => None,
     }
+}
+
+fn case_kind(number: &str) -> &str {
+    number
+        .get(4..)
+        .unwrap_or_default()
+        .trim_end_matches(|c: char| c.is_ascii_digit())
 }
 
 fn receipt_date(result: &str) -> String {
@@ -257,6 +270,16 @@ impl Docket {
                         .any(|row| side(&plain(&row["btprtDvsNm"])) == own_side),
             ..Self::default()
         };
+        if !criminal && !own_side.is_empty() {
+            docket.judgment_received = rows(&data["dlt_btprtCttLst"])
+                .filter(|row| {
+                    side(&plain(&row["btprtDvsNm"])) == own_side
+                        && (own_rows == 1
+                            || compact(&plain(&row["btprtNm"])) == docket.represented_party)
+                })
+                .filter_map(|row| parsed_date(&day(&plain(&row["adjdocRchYmd"]))))
+                .min();
+        }
         let mut opponent_filings = BTreeSet::new();
         for row in rows(&data["dlt_hrngProgCurst"])
             .chain(progress.into_iter().flat_map(|p| rows(&p["dlt_csProgCtt"])))
@@ -434,6 +457,124 @@ impl Docket {
             .map_or(tail, |(_, name)| name);
         compact(name) == self.represented_party
     }
+
+    fn judgment_service(
+        &self,
+        representative: &str,
+        judgment: NaiveDate,
+        today: NaiveDate,
+    ) -> Option<NaiveDate> {
+        let name = compact(representative);
+        self.judgment_received
+            .into_iter()
+            .chain(self.deliveries.iter().filter_map(|service| {
+                let document = compact(&service.document);
+                if ["판결정본", "판결서", "판결문"]
+                    .iter()
+                    .any(|word| document.contains(word))
+                    && !["판결서열람", "판결문열람", "판결문제공", "판결문공개"]
+                        .iter()
+                        .any(|word| document.contains(word))
+                    && (self.representative_matches(&service.recipient, &name)
+                        || self.is_represented_party(&service.recipient))
+                {
+                    parsed_date(&service.received)
+                } else {
+                    None
+                }
+            }))
+            .filter(|date| *date >= judgment && *date <= today)
+            .min()
+    }
+}
+
+fn parsed_date(text: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+}
+
+pub fn judgment_deadline(
+    observed: &Observation,
+    number: &str,
+    representative: &str,
+    today: NaiveDate,
+) -> JudgmentDeadline {
+    let (civil, days) = match case_kind(number) {
+        "가합" | "가단" | "가소" | "구합" | "구단" => (true, 14),
+        "고합" | "고단" | "고정" => (false, 7),
+        _ => return JudgmentDeadline::None,
+    };
+    if observed.finalized() {
+        return JudgmentDeadline::None;
+    }
+    let order = compact(observed.text("판결 주문"));
+    let settled_without_judgment = [
+        "취하",
+        "소취하",
+        "조정성립",
+        "화해성립",
+        "화해권고결정",
+        "화해간주",
+        "조정에갈음하는결정",
+        "소장각하명령",
+        "공소기각결정",
+        "이송",
+    ]
+    .iter()
+    .any(|word| order.starts_with(word));
+    if settled_without_judgment {
+        return JudgmentDeadline::None;
+    }
+    let judgment = parsed_date(&day(observed.text("선고일자")))
+        .filter(|_| observed.order())
+        .or_else(|| {
+            observed
+                .hearings
+                .iter()
+                .filter(|h| {
+                    h.kind == "선고"
+                        && matches!(
+                            compact(&h.result).as_str(),
+                            "선고" | "판결선고" | "선고완료"
+                        )
+                })
+                .filter_map(|h| parsed_date(&h.day))
+                .max()
+        });
+    let Some(judgment) = judgment.filter(|date| *date <= today) else {
+        return JudgmentDeadline::None;
+    };
+    let (trigger, label) = if civil {
+        let Some(received) = observed
+            .docket
+            .as_ref()
+            .and_then(|docket| docket.judgment_service(representative, judgment, today))
+        else {
+            return JudgmentDeadline::WaitingForService;
+        };
+        (received, "판결문 송달")
+    } else {
+        (judgment, "제1심 판결 선고")
+    };
+    let Some((date, holidays_verified)) =
+        appeal_due(trigger, days, false).filter(|(date, _)| *date >= today)
+    else {
+        return JudgmentDeadline::None;
+    };
+    let holiday_note = if holidays_verified {
+        ""
+    } else {
+        "\n해당 연도의 공휴일 자료가 아직 없어 법원에 항소기한을 확인하세요."
+    };
+    JudgmentDeadline::Scheduled(Reminder {
+        signature: "reminder|file-appeal".into(),
+        kind: if holidays_verified {
+            FILE_APPEAL
+        } else {
+            "항소 제기 마감일 확인"
+        },
+        date,
+        basis: format!("{label} {trigger} · {days}일{holiday_note}"),
+    })
 }
 
 fn extension_order(text: &str) -> bool {
@@ -547,6 +688,31 @@ mod tests {
             Some((date("2028-01-17"), false))
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn criminal_appeal_uses_first_instance_pronouncement() {
+    let observed = Observation {
+        summary: [
+            ("판결 주문".into(), "징역 1년".into()),
+            ("선고일자".into(), "2026.11.27".into()),
+        ]
+        .into(),
+        ..Observation::default()
+    };
+    let today = parsed_date("2026-11-29").unwrap();
+    let JudgmentDeadline::Scheduled(reminder) =
+        judgment_deadline(&observed, "2026고단10", "", today)
+    else {
+        panic!("criminal appeal reminder should use pronouncement");
+    };
+    assert_eq!(reminder.date.to_string(), "2026-12-04");
+    assert_eq!(reminder.kind, "항소 제기 마감일");
+    assert!(matches!(
+        judgment_deadline(&observed, "2026노10", "", today),
+        JudgmentDeadline::None
+    ));
 }
 
 fn appeal_due(received: NaiveDate, days: u64, extended: bool) -> Option<(NaiveDate, bool)> {

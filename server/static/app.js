@@ -223,7 +223,8 @@ function renderDetail(row) {
   }
   const stage = judgmentStage(row);
   const pending = stage === "decided" && row.refresh_pending ? " · 상소·확정 정보 조회 중" : "";
-  $("detail-time").textContent = `최근 확인 ${fmt(row.last_checked)}${pending}`;
+  const service = row.observed?.awaiting_judgment_service ? " · 판결문 송달 확인 중" : "";
+  $("detail-time").textContent = `최근 확인 ${fmt(row.last_checked)}${pending}${service}`;
   const detail = $("detail");
   detail.replaceChildren(node("dt", "사건 종류"), node("dd", row.case_category || "확인되지 않음"));
   if (stage === "checking_order" || stage === "decided") {
@@ -308,7 +309,7 @@ async function fetchCases(){
     else setCalendarConfigured(data.calendar_configured);
   }
   if(!data.calendar_configured)notice("Google Calendar가 아직 연결되지 않았습니다. 계정을 연결하면 대기 중인 일정을 반영합니다.",true);
-  else notice(`자동 확인 중 · 선고일 ${state.config.watch_hours[0]}–${state.config.watch_hours[1]}시, ${state.config.verdict_retry_minutes}분 간격 · 하루 최대 ${state.config.verdict_checks_per_day}회`);
+  else notice("자동 확인 중 · 한국시간 09시·11시·14시·17시 · 법원에서 확정일이 확인되면 자동 종료");
 }
 function searchCases(){clearTimeout(searchTimer);state.query=$("case-search").value.trim();state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));}
 $("search-form").addEventListener("submit",event=>{event.preventDefault();searchCases();});
