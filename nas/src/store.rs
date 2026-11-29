@@ -16,7 +16,7 @@ use rusqlite::{
     functions::FunctionFlags, params, params_from_iter, Connection, OpenFlags, OptionalExtension,
     Row, TransactionBehavior,
 };
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -56,6 +56,16 @@ pub enum CaseScope {
 pub enum CaseSelector<'a> {
     Search(&'a str),
     Exact(&'a str),
+}
+
+#[derive(Serialize)]
+pub struct BulkRefresh {
+    total: u32,
+    pending: u32,
+    checked: u32,
+    partial: u32,
+    failed: u32,
+    skipped: u32,
 }
 
 impl<'a> From<&'a str> for CaseSelector<'a> {
@@ -246,6 +256,22 @@ impl Store {
         })
     }
 
+    pub fn bulk_refresh(&self) -> Result<BulkRefresh> {
+        self.write(|db| {
+            let current = bulk_refresh_status(db)?;
+            if current.pending != 0 {
+                return Ok(current);
+            }
+            db.execute("DELETE FROM case_bulk_refresh", [])?;
+            db.execute(
+                "INSERT INTO case_bulk_refresh(case_id) SELECT id FROM cases
+                 WHERE active AND state!='other_counsel' AND (state!='done' OR next_check IS NOT NULL)",
+                [],
+            )?;
+            bulk_refresh_status(db)
+        })
+    }
+
     pub fn set_representative(&self, id: &str, name: &str, apply_all: bool) -> Result<bool> {
         self.write(|db| {
             let time = now();
@@ -265,21 +291,29 @@ impl Store {
     }
 
     pub fn active(&self, id: &str, active: bool) -> Result<bool> {
-        self.write(|db| Ok(db.execute("UPDATE cases SET active=?1,next_check=CASE WHEN ?1 THEN ?2 ELSE next_check END WHERE id=?3 AND state!='other_counsel'",
-            params![active,now(),id])? != 0))
+        self.write(|db| {
+            let changed = db.execute("UPDATE cases SET active=?1,next_check=CASE WHEN ?1 THEN ?2 ELSE next_check END WHERE id=?3 AND state!='other_counsel'",
+                params![active,now(),id])? != 0;
+            if changed && !active {
+                finish_bulk_check(db, id, "skipped")?;
+            }
+            Ok(changed)
+        })
     }
 
     pub fn detail_refresh(&self, id: &str) -> Result<Option<Value>> {
         self.write(|db| {
-            let row = db.query_row("SELECT snapshot,manual,lease_until,last_checked,detail_refresh_at,state FROM cases WHERE id=?1", [id], |r|
-                Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,f64>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,f64>(4)?,r.get::<_,String>(5)?))).optional()?;
-            let Some((snapshot,manual,lease,checked,last,state)) = row else { return Ok(None); };
+            let row = db.query_row("SELECT snapshot,manual,lease_until,last_checked,detail_refresh_at,state,
+                EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=cases.id AND b.outcome='pending')
+                FROM cases WHERE id=?1", [id], |r|
+                Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,f64>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,f64>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?))).optional()?;
+            let Some((snapshot,manual,lease,checked,last,state,bulk_pending)) = row else { return Ok(None); };
             if state == "other_counsel" { return Ok(Some(json!({"queued":false,"reason":"other_counsel"}))); }
             let observed = Observation::read(&snapshot)?;
             let at = now();
             let has_detail = if observed.order() { observed.summary.contains_key("확정 여부") }
                 else { observed.progress.is_some() };
-            let (queued, reason) = if manual || lease > at { (true, "pending") }
+            let (queued, reason) = if manual || lease > at || bulk_pending { (true, "pending") }
                 else if checked.is_some_and(|checked| at-checked<60.0) && has_detail { (false,"fresh") }
                 else if last != 0.0 && at-last < 60.0 { (false,"cooldown") }
                 else {
@@ -396,7 +430,8 @@ impl Store {
         let count = usize::try_from(count)?;
         let pages = count.div_ceil(size).max(1);
         let page = page.min(pages);
-        let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error
+        let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error,
+            EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending') AS bulk_pending
             FROM cases c LEFT JOIN (SELECT e.case_id, SUM(e.payload_hash!=e.synced_hash) AS pending, MAX(e.last_error) AS error
                 FROM events e JOIN cases owner ON owner.id=e.case_id WHERE owner.state!='other_counsel' GROUP BY e.case_id) e
             ON e.case_id=c.id {filter} ORDER BY upcoming_key(c.snapshot) ASC NULLS LAST,c.created DESC,c.id DESC LIMIT {size} OFFSET {}",size*(page-1));
@@ -436,7 +471,7 @@ impl Store {
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
                 "calendar_error":row.get::<_,String>("calendar_error")?,"observed":observed,"case_category":case_category,
-                "party_role":observed.party_role,"refresh_pending":row.get::<_,bool>("manual")?||row.get::<_,f64>("lease_until")?>time,
+                "party_role":observed.party_role,"refresh_pending":row.get::<_,bool>("manual")?||row.get::<_,f64>("lease_until")?>time||row.get::<_,bool>("bulk_pending")?,
                 "next_hearing":next_hearing,"show_progress":!observed.order(),
                 "progress_interval":if observed.order(){Value::Null}else{observed.interval(moment)}}));
         }
@@ -448,6 +483,7 @@ impl Store {
         Ok(
             json!({"cases":cases,"total":count,"scope_total":scope_total,"page":page,"page_size":size,"pages":pages,
             "metrics":{"total":total,"ongoing":ongoing,"monitoring":monitoring,"waiting":waiting,"pending":pending},
+            "bulk_refresh":bulk_refresh_status(&db)?,
             "worker_heartbeat":meta::<Value>(&db,"worker_heartbeat")?,"calendar_configured":calendar_configured}),
         )
     }
@@ -577,14 +613,24 @@ impl Store {
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
-            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative
-                FROM cases WHERE (manual OR (active AND state!='other_counsel')) AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
+            let mut stmt = db.prepare("WITH due(id,due_at) AS (
+                SELECT id,next_check FROM cases WHERE next_check<=?1 AND (manual OR (active AND state!='other_counsel'))
+                UNION ALL
+                SELECT c.id,?1 FROM case_bulk_refresh b JOIN cases c ON c.id=b.case_id
+                 WHERE b.outcome='pending' AND c.active AND c.state!='other_counsel'
+                   AND (c.next_check IS NULL OR c.next_check>?1)
+            )
+            SELECT c.id,c.court,c.case_number,c.party,c.state,c.manual,c.verdict_count_day,c.verdict_count,
+                c.next_check,c.representative,
+                EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending')
+            FROM due JOIN cases c ON c.id=due.id WHERE c.lease_until<=?1 ORDER BY due.due_at,c.id")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
             let today = moment.date_naive().to_string();
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
                 if r.get::<_,String>(4)? == "awaiting_order" && !r.get::<_,bool>(5)?
+                    && !r.get::<_,bool>(10)?
                     && !regular_check_due(r.get::<_,f64>(8)?) {
                     let capped = r.get::<_,String>(6)? == today && r.get::<_,u32>(7)? >= s.verdict_checks_per_day;
                     if capped || moment.hour() < s.watch_start_hour || moment.hour() >= s.watch_end_hour {
@@ -630,6 +676,7 @@ impl Store {
             if state == "other_counsel" && o.warnings.is_empty() {
                 o.manual_progress_updates = manual_progress_updates(&previous, &o);
             }
+            finish_bulk_check(db, &job.id, if o.warnings.is_empty() { "checked" } else { "partial" })?;
             o.registered_higher_cases = previous.registered_higher_cases;
             let own_counsel_found = o.counsel.as_ref().is_some_and(|counsel| counsel.name == default_lawyer);
             let another_counsel = !own_counsel_found
@@ -701,6 +748,7 @@ impl Store {
             let row = db.query_row("SELECT failures,manual,state,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
             let Some((failures,manual,state,mut count,mut count_day,snapshot)) = row else {return Ok(());};
+            finish_bulk_check(db, &job.id, "failed")?;
             let message: String = message.chars().take(1000).collect();
             if state == "other_counsel" {
                 db.execute("UPDATE cases SET manual=0,next_check=NULL,last_error=?1,failures=?2,
@@ -785,6 +833,34 @@ fn possible_higher_case(observed: &Observation) -> bool {
                 .iter()
                 .any(|word| row.content.contains(word))
         })
+}
+
+fn bulk_refresh_status(db: &Connection) -> Result<BulkRefresh> {
+    Ok(db.query_row(
+        "SELECT COUNT(*),COUNT(*) FILTER (WHERE outcome='pending'),
+          COUNT(*) FILTER (WHERE outcome='checked'),COUNT(*) FILTER (WHERE outcome='partial'),
+          COUNT(*) FILTER (WHERE outcome='failed'),COUNT(*) FILTER (WHERE outcome='skipped')
+         FROM case_bulk_refresh",
+        [],
+        |row| {
+            Ok(BulkRefresh {
+                total: row.get(0)?,
+                pending: row.get(1)?,
+                checked: row.get(2)?,
+                partial: row.get(3)?,
+                failed: row.get(4)?,
+                skipped: row.get(5)?,
+            })
+        },
+    )?)
+}
+
+fn finish_bulk_check(db: &Connection, id: &str, outcome: &str) -> Result<()> {
+    db.execute(
+        "UPDATE case_bulk_refresh SET outcome=?1 WHERE case_id=?2 AND outcome='pending'",
+        params![outcome, id],
+    )?;
+    Ok(())
 }
 
 fn masked_party_name(name: &str) -> bool {
@@ -1134,6 +1210,85 @@ fn append_text(value: &Value, text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_refresh_reuses_the_worker_and_preserves_tracking_boundaries() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("cases.sqlite3");
+        let store = Store::open(&path)?;
+        let settings = Settings::from_env()?;
+        let at = now() + 1.0;
+        let inputs: Vec<_> = (1..=8)
+            .map(|number| CaseInput {
+                court: "가상법원".into(),
+                case_number: format!("2026가단{number}"),
+                party: "가상당사자".into(),
+                representative: None,
+            })
+            .collect();
+        let ids = store.import(&inputs)?;
+        store.write(|db| {
+            db.execute("UPDATE cases SET state='monitoring',next_check=?1", [at + 4000.0])?;
+            db.execute("UPDATE cases SET next_check=?1 WHERE id=?2", params![at,&ids[0]])?;
+            let today = local(at,settings.timezone).date_naive().to_string();
+            db.execute("UPDATE cases SET state='awaiting_order',verdict_count=?1,verdict_count_day=?2 WHERE id=?3",
+                params![settings.verdict_checks_per_day,today,&ids[1]])?;
+            db.execute("UPDATE cases SET state='done',snapshot=?1 WHERE id=?2",
+                params![json!({"summary":{"판결 주문":"원고승"}}).to_string(),ids[3]])?;
+            db.execute("UPDATE cases SET state='done',next_check=NULL,snapshot=?1 WHERE id=?2",
+                params![json!({"summary":{"판결 주문":"원고승","확정 여부":"확정됨 (2026.11.10)"}}).to_string(),ids[5]])?;
+            db.execute("UPDATE cases SET active=0 WHERE id=?1", [&ids[6]])?;
+            db.execute("UPDATE cases SET state='other_counsel',active=0,next_check=NULL WHERE id=?1", [&ids[7]])?;
+            Ok(())
+        })?;
+
+        let in_flight = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(in_flight.id, ids[0]);
+        let started = store.bulk_refresh()?;
+        assert_eq!((started.total, started.pending), (5, 5));
+        store.complete(&in_flight, Observation::default(), at, &settings)?;
+        let reopened = Store::open(&path)?;
+        let reused = reopened.bulk_refresh()?;
+        assert_eq!((reused.total, reused.pending, reused.checked), (5, 4, 1));
+        assert_eq!(
+            reopened.detail_refresh(&ids[2])?.unwrap()["reason"],
+            "pending"
+        );
+        reopened.active(&ids[4], false)?;
+
+        let mut claimed = BTreeSet::new();
+        for _ in 0..3 {
+            let job = reopened.claim_case(at, &settings)?.unwrap();
+            assert!(claimed.insert(job.id.clone()));
+            if job.id == ids[2] {
+                reopened.fail_case(&job, "가상 조회 실패", at, &settings)?;
+            } else {
+                let warnings = if job.id == ids[3] {
+                    vec!["가상 진행 내역 조회 오류".into()]
+                } else {
+                    vec![]
+                };
+                reopened.complete(
+                    &job,
+                    Observation {
+                        warnings,
+                        ..Default::default()
+                    },
+                    at,
+                    &settings,
+                )?;
+            }
+        }
+        assert_eq!(claimed, ids[1..4].iter().cloned().collect());
+        assert!(reopened.claim_case(at, &settings)?.is_none());
+        let result = reopened.page("", 1, 10, CaseScope::All, settings.timezone, false)?;
+        assert_eq!(
+            result["bulk_refresh"],
+            json!({"total":5,"pending":0,"checked":2,"partial":1,"failed":1,"skipped":1})
+        );
+        assert_eq!(reopened.bulk_refresh()?.total, 4);
+        Ok(())
+    }
 
     #[test]
     fn restores_masked_automatic_names_without_replacing_cases_or_events() -> Result<()> {

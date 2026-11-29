@@ -272,7 +272,7 @@ class MonitorApp(tk.Tk):
     def _show_changelog(self):
         messagebox.showinfo(
             f"v{VERSION} 변경 내역",
-            "NAS 웹 버전에서 다른 대리인이 선임된 사건의 자동 조회를 종료하고, 지금 확인으로 최신 진행 내역을 볼 수 있습니다.",
+            "NAS 웹 버전에서 추적 사건 모두 확인으로 자동 추적 중인 사건을 한 건씩 다시 조회할 수 있습니다.",
             parent=self,
         )
 
