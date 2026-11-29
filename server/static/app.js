@@ -88,7 +88,7 @@ function judgmentStage(row) {
   return "before_verdict";
 }
 function caseBadge(row) {
-  if (row.state === "other_counsel") return node("span", "다른 대리인 · 조회 종료", "badge pause");
+  if (row.state === "other_counsel") return node("span", "다른 대리인 · 자동 조회 종료", "badge pause");
   if (!row.active) return node("span", "일시중지", "badge pause");
   const stage = judgmentStage(row);
   const label = stage === "before_verdict" ? (row.state === "pending" ? "pending" : "monitoring") : stage;
@@ -173,7 +173,13 @@ function renderCases(){
     if(row.calendar_error)sync.append(node("div",row.calendar_error,"error"));
     const actions=node("td");
     const group=node("div",undefined,"row-actions");
-    if(row.state!=="other_counsel")group.append(button("지금 확인",()=>api(`/cases/${row.id}/refresh`,{})),button(row.active?"중지":"재개",()=>api(`/cases/${row.id}/active`,{active:!row.active})));
+    const refresh = button("지금 확인", async () => {
+      await api(`/cases/${row.id}/refresh`, {});
+      if (row.state === "other_counsel" && state.cases.some(item => item.id === row.id)) state.selected = row.id;
+    });
+    group.append(refresh);
+    if (row.state === "other_counsel") refresh.disabled = row.refresh_pending;
+    else group.append(button(row.active?"중지":"재개",()=>api(`/cases/${row.id}/active`,{active:!row.active})));
     actions.append(group);
     tr.append(checkCell,caseCell,node("td",row.party),status,day,checked,sync,actions);
     table.append(tr);
@@ -250,7 +256,7 @@ function renderDetail(row) {
     detail.append(node("dt", "자동 등록 출처"), node("dd", row.higher_case_origin));
   }
   if (row.state === "other_counsel") {
-    detail.append(node("dt", "조회 상태"), node("dd", "법원 명단에서 해당 당사자의 다른 대리인이 확인되어 조회를 종료했습니다."));
+    detail.append(node("dt", "조회 상태"), node("dd", "다른 대리인이 확인돼 자동 조회를 종료했습니다. 지금 확인을 누르면 최신 진행 내역을 볼 수 있습니다."));
   }
   if (stage === "checking_order" || stage === "decided") {
     const fields = ["판결 주문", "선고일자"];

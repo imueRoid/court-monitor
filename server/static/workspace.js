@@ -200,7 +200,7 @@ function showCaseWorkspace(data) {
     if (entry.order) item.append(node("p", entry.order, "workspace-record"));
     if (entry.finality) item.append(node("p", "확정 " + entry.finality));
     if (entry.next_hearing) item.append(node("p", "차회 " + hearingText(entry.next_hearing)));
-    if (entry.state === "other_counsel") item.append(node("p", "다른 대리인 · 조회 종료", "hint"));
+    if (entry.state === "other_counsel") item.append(node("p", "다른 대리인 · 자동 조회 종료", "hint"));
     return item;
   });
   $("case-deadlines").hidden = deadlines.length === 0;
@@ -267,13 +267,18 @@ function renderCaseProgress(row) {
   if ($("progress-panel").hidden) return;
   $("progress-filters").hidden = !enabled;
   const select = $("progress-filter");
+  const showInterval = row.show_progress && row.state !== "other_counsel";
+  const updates = row.observed?.manual_progress_updates;
+  const newOption = select.querySelector('[value="new"]');
+  newOption.disabled = newOption.hidden = !Array.isArray(updates);
   if (workspaceState.progress?.id !== row.id) {
-    select.value = row.show_progress ? "interval" : "all";
+    select.value = showInterval ? "interval" : "all";
     $("progress-search").value = "";
     workspaceState.progress = {id:row.id, limit:20};
   }
-  select.querySelector('[value="interval"]').disabled = !row.show_progress;
-  if (!row.show_progress && select.value === "interval") select.value = "all";
+  select.querySelector('[value="interval"]').disabled = !showInterval;
+  if (!showInterval && select.value === "interval") select.value = "all";
+  if (newOption.disabled && select.value === "new") select.value = "all";
   const mode = enabled ? select.value : "interval";
   const interval = row.progress_interval || {};
   const range = $("progress-range");
@@ -285,17 +290,21 @@ function renderCaseProgress(row) {
   } else range.textContent = "";
   const folded = text => text.toLocaleLowerCase().replace(/\s/g, "");
   const query = folded($("progress-search").value);
+  const newEntries = new Set((updates || []).map(index => row.observed.progress?.[index]));
   const entries = (mode === "interval" ? interval.entries : row.observed?.progress) || [];
   const filtered = entries.filter(entry =>
-    (mode === "interval" || mode === "all" || progressType(entry) === mode) &&
+    (mode === "interval" || mode === "all" || (mode === "new" ? newEntries.has(entry) : progressType(entry) === mode)) &&
     (!query || folded(`${entry.day} ${entry.content} ${entry.result}`).includes(query)));
   $("progress-status").textContent = state.detailErrors.get(row.id) ||
     (row.refresh_pending ? "최신 진행 내역을 조회하고 있습니다. 저장된 내역을 먼저 표시합니다." :
-      filtered.length ? `${filtered.length}건 · 최신순` : "조건에 맞는 진행 내역이 없습니다.");
+      filtered.length ? `${filtered.length}건 · 최신순${updates ? ` · 이번 조회 새 내역 ${updates.length}건` : ""}` : "조건에 맞는 진행 내역이 없습니다.");
   const limit = workspaceState.progress.limit;
   $("progress-entries").replaceChildren(...filtered.slice(0, limit).map(entry => {
     const item = node("li");
-    item.append(node("time", entry.day), node("div", entry.content || "진행 결과"));
+    const content = node("div");
+    if (newEntries.has(entry)) content.append(node("span", "새로 확인", "badge progress-new"));
+    content.append(document.createTextNode(entry.content || "진행 결과"));
+    item.append(node("time", entry.day), content);
     if (entry.result) item.append(node("div", entry.result, "progress-result"));
     return item;
   }));

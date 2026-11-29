@@ -121,6 +121,8 @@ pub struct Observation {
     pub no_hearing_cancelled_through: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<Vec<Progress>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_progress_updates: Option<Vec<usize>>,
     pub warnings: Vec<String>,
     pub case_category: String,
     pub party_role: String,

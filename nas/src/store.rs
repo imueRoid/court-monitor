@@ -240,7 +240,7 @@ impl Store {
     pub fn refresh(&self, id: &str) -> Result<bool> {
         self.write(|db| {
             Ok(db.execute(
-                "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2 AND state!='other_counsel'",
+                "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
                 params![now(), id],
             )? != 0)
         })
@@ -555,11 +555,30 @@ impl Store {
         })
     }
 
+    pub fn initialize_registered_counsel_checks(&self, at: f64) -> Result<()> {
+        self.write(|db| {
+            if meta::<bool>(db, "registered_counsel_checks_initialized")?.unwrap_or(false)
+                || meta::<String>(db, "lawyer_name")?
+                    .unwrap_or_default()
+                    .is_empty()
+            {
+                return Ok(());
+            }
+            db.execute(
+                "UPDATE cases SET next_check=?1 WHERE active AND state!='other_counsel'
+                 AND (state!='done' OR next_check IS NOT NULL)
+                 AND (next_check IS NULL OR next_check>?1)",
+                [at],
+            )?;
+            set_meta(db, "registered_counsel_checks_initialized", true)
+        })
+    }
+
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
-            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative,higher_case_origin
-                FROM cases WHERE (active OR manual) AND state!='other_counsel' AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
+            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative
+                FROM cases WHERE (manual OR (active AND state!='other_counsel')) AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
             let today = moment.date_naive().to_string();
@@ -578,8 +597,7 @@ impl Store {
                 let representative: String = r.get(9)?;
                 let lawyer_name = if representative.is_empty() { default_lawyer.clone() } else { representative };
                 let party: String = r.get(3)?;
-                let tracked_party = if r.get::<_,String>(10)?.is_empty() { party.clone() }
-                    else { represented_appeal_party(db, &id, &party)? };
+                let tracked_party = represented_party(db, &id, &party)?;
                 let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party,tracked_party,lawyer_name,lease:hex::encode(random::<16>()?) };
                 db.execute("UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",params![at+600.0,job.lease,job.id])?;
                 return Ok(Some(job));
@@ -590,12 +608,12 @@ impl Store {
 
     pub fn complete(&self, job: &CaseJob, mut o: Observation, at: f64, s: &Settings) -> Result<()> {
         self.write(|db| {
-            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative,active,higher_case_origin FROM cases WHERE id=?1 AND lease_token=?2",
+            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative,active,state FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?))).optional()?;
-            let Some((manual,day,count,count_day,snapshot,representative,active,origin)) = row else { return Ok(()); };
+            let Some((manual,day,count,count_day,snapshot,representative,active,state)) = row else { return Ok(()); };
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
             let current_lawyer = if representative.is_empty() { &default_lawyer } else { &representative };
-            if current_lawyer != &job.lawyer_name {
+            if state != "other_counsel" && current_lawyer != &job.lawyer_name {
                 db.execute("UPDATE cases SET manual=1,next_check=?1,lease_until=0,lease_token='' WHERE id=?2",
                     params![at,job.id])?;
                 return Ok(());
@@ -609,11 +627,20 @@ impl Store {
             o.retain_judgment(&previous);
             case_activity::record_changes(db, &job.id, &previous, &o, at)?;
             case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
+            if state == "other_counsel" && o.warnings.is_empty() {
+                o.manual_progress_updates = manual_progress_updates(&previous, &o);
+            }
             o.registered_higher_cases = previous.registered_higher_cases;
-            if !origin.is_empty() && crate::domain::docket::counsel::different_party_attorney(&o.party_attorneys, &default_lawyer) {
+            let own_counsel_found = o.counsel.as_ref().is_some_and(|counsel| counsel.name == default_lawyer);
+            let another_counsel = !own_counsel_found
+                && crate::domain::docket::counsel::different_party_attorney(&o.party_attorneys, &default_lawyer);
+            if state == "other_counsel" || another_counsel {
+                o.awaiting_judgment_service = false;
                 db.execute("UPDATE cases SET state='other_counsel',active=0,manual=0,snapshot=?1,last_checked=?2,next_check=NULL,
                     last_error='',failures=0,lease_until=0,lease_token='' WHERE id=?3", params![serde_json::to_string(&o)?,at,job.id])?;
-                return log(db,&job.id,at,"info","상급심에 다른 대리인이 확인되어 자동 조회를 종료했습니다.");
+                let message = if state == "other_counsel" { "종료된 사건의 진행 내역을 수동으로 확인했습니다." }
+                    else { "다른 대리인이 확인되어 자동 조회를 종료했습니다." };
+                return log(db,&job.id,at,"info",message);
             }
             if active && o.order() {
                 register_higher_cases(db, job, &mut o, at)?;
@@ -674,6 +701,12 @@ impl Store {
             let row = db.query_row("SELECT failures,manual,state,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
             let Some((failures,manual,state,mut count,mut count_day,snapshot)) = row else {return Ok(());};
+            let message: String = message.chars().take(1000).collect();
+            if state == "other_counsel" {
+                db.execute("UPDATE cases SET manual=0,next_check=NULL,last_error=?1,failures=?2,
+                  lease_until=0,lease_token='' WHERE id=?3",params![message,failures.saturating_add(1),job.id])?;
+                return log(db,&job.id,at,"error",&message);
+            }
             let mut due = if manual {at} else {at + f64::from((900 * 2u32.pow(failures.min(6))).min(21600))};
             let moment = local(at,s.timezone);
             let regular = stamp(next_regular_check(moment));
@@ -686,7 +719,6 @@ impl Store {
                     due = regular;
                 }
             }
-            let message: String = message.chars().take(1000).collect();
             let due = (manual || state != "done" || !Observation::read(&snapshot)?.finalized()).then_some(due.min(regular));
             db.execute("UPDATE cases SET last_error=?1,failures=?2,next_check=?3,verdict_count=?4,verdict_count_day=?5,
                 lease_until=0,lease_token='' WHERE id=?6", params![message,failures.saturating_add(1),due,count,count_day,job.id])?;
@@ -770,9 +802,9 @@ fn masked_party_name(name: &str) -> bool {
     suffix >= 2
 }
 
-fn represented_appeal_party(db: &Connection, id: &str, party: &str) -> Result<String> {
-    // The search key may be the opposing party. Check counsel against the client
-    // verified in the linked lower case when that identity is available.
+fn represented_party(db: &Connection, id: &str, party: &str) -> Result<String> {
+    // The search key may be the opposing party. Use the client verified here
+    // or in a linked lower case when available.
     let mut statement = db.prepare(
         "WITH RECURSIVE lower_cases(id) AS (
             VALUES (?1)
@@ -783,9 +815,10 @@ fn represented_appeal_party(db: &Connection, id: &str, party: &str) -> Result<St
             WHERE child.higher_case_origin=parent.court || ' ' || parent.case_number
                 AND parent.party=?2
          )
-         SELECT DISTINCT json_extract(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ELSE '{}' END,
-           '$.counsel.client')
-         FROM lower_cases JOIN cases c ON c.id=lower_cases.id WHERE c.id!=?1",
+         SELECT DISTINCT CASE WHEN json_valid(c.snapshot) THEN
+             CASE WHEN json_extract(c.snapshot,'$.counsel.role')!=''
+                 THEN json_extract(c.snapshot,'$.counsel.client') END END
+         FROM lower_cases JOIN cases c ON c.id=lower_cases.id",
     )?;
     let clients = statement
         .query_map(params![id, party], |row| row.get::<_, Option<String>>(0))?
@@ -804,6 +837,24 @@ fn represented_appeal_party(db: &Connection, id: &str, party: &str) -> Result<St
     } else {
         Ok(String::new())
     }
+}
+
+fn manual_progress_updates(before: &Observation, after: &Observation) -> Option<Vec<usize>> {
+    use crate::domain::Progress;
+    fn key(entry: &Progress) -> (&str, &str, &str) {
+        (&entry.day, &entry.content, &entry.result)
+    }
+    let existing: BTreeSet<_> = before.progress.as_ref()?.iter().map(key).collect();
+    Some(
+        after
+            .progress
+            .as_ref()?
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !existing.contains(&key(entry)))
+            .map(|(i, _)| i)
+            .collect(),
+    )
 }
 
 fn repair_masked_appeal_parties(db: &Connection, at: f64) -> Result<()> {
@@ -890,7 +941,7 @@ fn save_default_lawyer(db: &Connection, name: &str, time: f64) -> Result<()> {
     if meta::<String>(db, "lawyer_name")?.as_deref() != Some(name) {
         set_meta(db, "lawyer_name", name)?;
         db.execute(
-            "UPDATE cases SET manual=1,next_check=?1 WHERE representative='' AND active=1
+            "UPDATE cases SET manual=1,next_check=?1 WHERE active=1 AND state!='other_counsel'
              AND (state!='done' OR next_check IS NOT NULL OR manual)",
             [time],
         )?;
@@ -1265,7 +1316,6 @@ mod tests {
             at,
             &settings,
         )?;
-        assert!(!store.refresh(&supreme_id)?);
         assert!(!store.active(&supreme_id, true)?);
         assert_eq!(store.detail_refresh(&supreme_id)?.unwrap()["queued"], false);
         assert!(store.claim_case(at + 86400.0, &settings)?.is_none());
@@ -1322,7 +1372,7 @@ mod tests {
             assert_eq!(row["refresh_pending"], true);
         }
         assert_eq!(find(2)["lawyer_name"], "다른변호사");
-        assert_eq!(find(2)["refresh_pending"], false);
+        assert_eq!(find(2)["refresh_pending"], true);
 
         store.active(&ids[1], false)?;
         store.write(|db| {
@@ -1344,7 +1394,79 @@ mod tests {
         assert_eq!(find(1)["lawyer_name"], "이가상");
         assert_eq!(find(1)["refresh_pending"], false);
         assert_eq!(find(2)["lawyer_name"], "다른변호사");
-        assert_eq!(find(2)["refresh_pending"], false);
+        assert_eq!(find(2)["refresh_pending"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn directly_registered_cases_stop_for_other_counsel_and_allow_one_off_updates() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at = now() + 2.0;
+        store.set_default_lawyer("김가상")?;
+        let id = &store.import(&[CaseInput {
+            court: "가상지법".into(),
+            case_number: "2026가단105".into(),
+            party: "가상의뢰인".into(),
+            representative: Some("박가상".into()),
+        }])?[0];
+        let old = crate::domain::Progress {
+            day: "2026-11-21".into(),
+            content: "사건 접수".into(),
+            result: String::new(),
+            action: String::new(),
+        };
+        let found = Observation {
+            progress: Some(vec![old.clone()]),
+            party_attorneys: Some(["박가상".into()].into()),
+            ..Default::default()
+        };
+        let job = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(job.lawyer_name, "박가상");
+        store.complete(&job, found, at, &settings)?;
+        assert_eq!(store.detail_refresh(id)?.unwrap()["queued"], false);
+        store.initialize_registered_counsel_checks(at + 1.0)?;
+        assert!(store.claim_case(at + 86400.0, &settings)?.is_none());
+        let stopped = || store.page("", 1, 10, CaseScope::Finished, settings.timezone, false);
+        assert_eq!(stopped()?["cases"][0]["state"], "other_counsel");
+        assert_eq!(stopped()?["cases"][0]["higher_case_origin"], "");
+        assert!(store.refresh(id)?);
+        let job = store.claim_case(at + 1.0, &settings)?.unwrap();
+        let updates = Observation {
+            progress: Some(vec![
+                crate::domain::Progress {
+                    day: "2026-11-22".into(),
+                    content: "준비서면 제출".into(),
+                    result: String::new(),
+                    action: "3".into(),
+                },
+                old,
+            ]),
+            hearings: vec![Hearing {
+                day: local(at + 172800.0, settings.timezone)
+                    .date_naive()
+                    .to_string(),
+                clock: "10:00".into(),
+                kind: "변론".into(),
+                ..Default::default()
+            }],
+            party_attorneys: Some(["김가상".into()].into()),
+            ..Default::default()
+        };
+        store.complete(&job, updates, at + 1.0, &settings)?;
+        let row = &stopped()?["cases"][0];
+        assert_eq!(row["state"], "other_counsel");
+        assert_eq!(row["active"], 0);
+        assert!(row["next_check"].is_null());
+        assert_eq!(row["observed"]["progress"][0]["content"], "준비서면 제출");
+        assert_eq!(row["observed"]["manual_progress_updates"], json!([0]));
+        assert!(store.events(id)?.is_empty());
+        assert!(store.refresh(id)?);
+        let job = store.claim_case(at + 2.0, &settings)?.unwrap();
+        store.fail_case(&job, "가상 조회 실패", at + 2.0, &settings)?;
+        assert_eq!(stopped()?["cases"][0]["last_error"], "가상 조회 실패");
+        assert!(store.claim_case(at + 86400.0, &settings)?.is_none());
         Ok(())
     }
 
