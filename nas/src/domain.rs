@@ -132,8 +132,6 @@ pub struct Observation {
     pub party_attorneys: Option<BTreeSet<String>>,
     #[serde(skip)]
     pub higher_cases: BTreeSet<CaseReference>,
-    #[serde(skip)]
-    pub higher_case_party: Option<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub registered_higher_cases: BTreeSet<CaseReference>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]

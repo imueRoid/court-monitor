@@ -20,7 +20,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -70,6 +70,7 @@ pub struct CaseJob {
     pub court: String,
     pub number: String,
     pub party: String,
+    pub tracked_party: String,
     pub lawyer_name: String,
     pub lease: String,
 }
@@ -163,6 +164,7 @@ impl Store {
                 db.execute("ALTER TABLE events ADD COLUMN reminder_source TEXT NOT NULL DEFAULT ''", [])?;
             }
             case_activity::restore_case_links(db)?;
+            repair_masked_appeal_parties(db, now())?;
             Ok(())
         })?;
         Ok(this)
@@ -556,7 +558,7 @@ impl Store {
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
-            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative
+            let mut stmt = db.prepare("SELECT id,court,case_number,party,state,manual,verdict_count_day,verdict_count,next_check,representative,higher_case_origin
                 FROM cases WHERE (active OR manual) AND state!='other_counsel' AND next_check<=?1 AND lease_until<=?1 ORDER BY next_check")?;
             let mut rows = stmt.query([at])?;
             let moment = local(at,s.timezone);
@@ -575,7 +577,10 @@ impl Store {
                 }
                 let representative: String = r.get(9)?;
                 let lawyer_name = if representative.is_empty() { default_lawyer.clone() } else { representative };
-                let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party:r.get(3)?,lawyer_name,lease:hex::encode(random::<16>()?) };
+                let party: String = r.get(3)?;
+                let tracked_party = if r.get::<_,String>(10)?.is_empty() { party.clone() }
+                    else { represented_appeal_party(db, &id, &party)? };
+                let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party,tracked_party,lawyer_name,lease:hex::encode(random::<16>()?) };
                 db.execute("UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",params![at+600.0,job.lease,job.id])?;
                 return Ok(Some(job));
             }
@@ -750,15 +755,108 @@ fn possible_higher_case(observed: &Observation) -> bool {
         })
 }
 
+fn masked_party_name(name: &str) -> bool {
+    if name.chars().any(|ch| "○●□*＊◯〇◌×✕".contains(ch)) {
+        return true;
+    }
+    let mut suffix = 0;
+    for ch in name.trim().chars().rev() {
+        if "oOｏＯxXｘＸ".contains(ch) {
+            suffix += 1;
+        } else {
+            return suffix >= 2 && ('가'..='힣').contains(&ch);
+        }
+    }
+    suffix >= 2
+}
+
+fn represented_appeal_party(db: &Connection, id: &str, party: &str) -> Result<String> {
+    // The search key may be the opposing party. Check counsel against the client
+    // verified in the linked lower case when that identity is available.
+    let mut statement = db.prepare(
+        "WITH RECURSIVE lower_cases(id) AS (
+            VALUES (?1)
+            UNION SELECT parent.id FROM lower_cases child_id
+                JOIN case_links link ON link.child_id=child_id.id
+                JOIN cases parent ON parent.id=link.parent_id
+                JOIN cases child ON child.id=link.child_id
+            WHERE child.higher_case_origin=parent.court || ' ' || parent.case_number
+                AND parent.party=?2
+         )
+         SELECT DISTINCT json_extract(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ELSE '{}' END,
+           '$.counsel.client')
+         FROM lower_cases JOIN cases c ON c.id=lower_cases.id WHERE c.id!=?1",
+    )?;
+    let clients = statement
+        .query_map(params![id, party], |row| row.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut verified = clients.into_iter().flatten();
+    let Some(client) = verified.next() else {
+        return Ok(party.to_owned());
+    };
+    if verified.next().is_some() {
+        return Ok(String::new());
+    }
+    if client.chars().count() >= 2 && !masked_party_name(&client) {
+        Ok(client)
+    } else if crate::court::name_matches_mask(&fold(&client), &fold(party)) {
+        Ok(party.to_owned())
+    } else {
+        Ok(String::new())
+    }
+}
+
+fn repair_masked_appeal_parties(db: &Connection, at: f64) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT child.id,child.party,parent.party FROM case_links link
+         JOIN cases child ON child.id=link.child_id JOIN cases parent ON parent.id=link.parent_id
+         WHERE child.higher_case_origin=parent.court || ' ' || parent.case_number",
+    )?;
+    loop {
+        let mut candidates = BTreeMap::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let party: String = row.get(1)?;
+            if masked_party_name(&party) {
+                let id: String = row.get(0)?;
+                let parent_party: String = row.get(2)?;
+                let (_, names) = candidates
+                    .entry(id)
+                    .or_insert_with(|| (party, BTreeSet::new()));
+                names.insert(parent_party);
+            }
+        }
+        drop(rows);
+        let mut repaired = 0;
+        for (id, (old_party, names)) in candidates {
+            let Some(party) = names.first().filter(|name| {
+                names.len() == 1 && name.chars().count() >= 2 && !masked_party_name(name)
+            }) else {
+                continue;
+            };
+            repaired += db.execute(
+                "UPDATE cases AS child SET party=?1,
+                  manual=CASE WHEN active THEN 1 ELSE manual END,
+                  next_check=CASE WHEN active THEN ?2 ELSE next_check END,lease_token='',lease_until=0
+                 WHERE child.id=?3 AND child.party=?4 AND NOT EXISTS
+                  (SELECT 1 FROM cases sibling WHERE sibling.court=child.court
+                    AND sibling.case_number=child.case_number AND sibling.party=?1)",
+                params![party, at, id, old_party],
+            )?;
+        }
+        if repaired == 0 {
+            return Ok(());
+        }
+    }
+}
+
 fn register_higher_cases(
     db: &Connection,
     job: &CaseJob,
     observed: &mut Observation,
     at: f64,
 ) -> Result<()> {
-    let Some(party) = &observed.higher_case_party else {
-        return Ok(());
-    };
+    let party = &job.party;
     let origin = format!("{} {}", job.court, job.number);
     for link in &observed.higher_cases {
         if !observed.registered_higher_cases.insert(link.clone()) {
@@ -987,6 +1085,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restores_masked_automatic_names_without_replacing_cases_or_events() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("cases.sqlite3");
+        let store = Store::open(&path)?;
+        let cases = [
+            ("가상지법", "2025가단42", "김의뢰인"),
+            ("가상고법", "2025나43", "김OO"),
+            ("가상대법원", "2025다44", "김◯◯"),
+            ("가상고법", "2025나45", "김××"),
+            ("가상고법", "2025나45", "김의뢰인"),
+            ("가상고법", "2025나46", "이○○"),
+            ("가상지법", "2025가단99", "이상담"),
+            ("가상지법", "2025가단99", "박상담"),
+            ("가상고법", "2025나98", "OO"),
+        ]
+        .into_iter()
+        .map(|(court, number, party)| CaseInput {
+            court: court.into(),
+            case_number: number.into(),
+            party: party.into(),
+            representative: None,
+        })
+        .collect::<Vec<_>>();
+        let ids = store.import(&cases)?;
+        store.write(|db| {
+            for (child, parent) in [(1,0),(2,1),(3,0),(8,6)] {
+                db.execute(
+                    "UPDATE cases SET higher_case_origin=?1,next_check=NULL WHERE id=?2",
+                    params![format!("{} {}", cases[parent].court, cases[parent].case_number), ids[child]],
+                )?;
+            }
+            db.execute("UPDATE cases SET active=0 WHERE id=?1", [&ids[2]])?;
+            db.execute("DELETE FROM meta WHERE key='case_links_initialized'", [])?;
+            db.execute(
+                "INSERT INTO events (id,case_id,signature,hearing,start_ts,payload,payload_hash,next_sync)
+                 VALUES ('saved-event',?1,'fixture','{}',0,'{}','saved',0)",
+                [&ids[1]],
+            )?;
+            Ok(())
+        })?;
+
+        let store = Store::open(&path)?;
+        let check = |store: &Store| -> Result<Vec<(String, String, bool, Option<f64>)>> {
+            let db = store.connection()?;
+            ids.iter()
+                .map(|id| {
+                    Ok(db.query_row(
+                        "SELECT id,party,active,next_check FROM cases WHERE id=?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )?)
+                })
+                .collect()
+        };
+        let repaired = check(&store)?;
+        assert_eq!(repaired[1].0, ids[1]);
+        assert_eq!(repaired[1].1, "김의뢰인");
+        assert!(repaired[1].3.is_some());
+        assert_eq!(
+            repaired[2],
+            (ids[2].clone(), "김의뢰인".into(), false, None)
+        );
+        assert_eq!(repaired[3].1, "김××");
+        assert_eq!(repaired[4].1, "김의뢰인");
+        assert_eq!(repaired[5].1, "이○○");
+        assert_eq!(repaired[8].1, "OO");
+        assert_eq!(store.events(&ids[1])?[0]["id"], "saved-event");
+        assert_eq!(check(&Store::open(&path)?)?, repaired);
+        Ok(())
+    }
+
+    #[test]
     fn closed_case_followups_are_registered_once_and_stop_only_with_other_counsel() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
@@ -1027,7 +1197,12 @@ mod tests {
                 ("확정 여부".into(), "확정됨 (2025.02.01)".into()),
             ]
             .into(),
-            higher_case_party: Some("김의뢰".into()),
+            counsel: Some(crate::domain::docket::counsel::Counsel {
+                name: "김가상".into(),
+                role: "피신청인".into(),
+                client: "박의뢰".into(),
+                firm: String::new(),
+            }),
             higher_cases: [complaint.clone()].into(),
             ..Default::default()
         };
@@ -1039,6 +1214,7 @@ mod tests {
         let lookup = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(lookup.number, complaint.number);
         assert_eq!(lookup.party, "김의뢰");
+        assert_eq!(lookup.tracked_party, "박의뢰");
         let id = lookup.id.clone();
         let hearing = Hearing {
             day: local(at + 86400.0, settings.timezone)
@@ -1070,7 +1246,6 @@ mod tests {
                 ("확정 여부".into(), "확정됨 (2025.02.10)".into()),
             ]
             .into(),
-            higher_case_party: Some("김의뢰".into()),
             higher_cases: [supreme.clone()].into(),
             party_attorneys: Some(["김가상".into(), "박가상".into()].into()),
             ..Default::default()
@@ -1078,6 +1253,8 @@ mod tests {
         store.complete(&lookup, second_transfer, at, &settings)?;
         let lookup = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(lookup.number, supreme.number);
+        assert_eq!(lookup.party, "김의뢰");
+        assert_eq!(lookup.tracked_party, "박의뢰");
         let supreme_id = lookup.id.clone();
         store.complete(
             &lookup,

@@ -727,6 +727,7 @@ mod tests {
                     court: "가상고등법원".into(),
                     number: "2026나2".into(),
                     party: "가상의뢰인".into(),
+                    tracked_party: "가상의뢰인".into(),
                     lawyer_name: String::new(),
                     lease: String::new(),
                 },

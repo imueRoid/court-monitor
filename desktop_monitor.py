@@ -272,7 +272,7 @@ class MonitorApp(tk.Tk):
     def _show_changelog(self):
         messagebox.showinfo(
             f"v{VERSION} 변경 내역",
-            "NAS 웹 버전에 로그인하면 업무 현황의 변경사항 화면이 먼저 열립니다.",
+            "NAS 웹 버전에서 상소심을 자동 등록할 때 원심에 저장된 조회용 당사자명을 그대로 사용합니다.",
             parent=self,
         )
 
