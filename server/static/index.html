@@ -14,8 +14,7 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>업무 현황에서 새 변경사항, 기일 충돌, 조회 오류와 캘린더 반영 대기를 확인할 수 있습니다.</li>
-      <li>사건 상세에서 송달·제출 기록을 골라 보고, 자동 등록된 기한의 계산 근거와 연결된 심급을 확인할 수 있습니다.</li>
+      <li>로그인하면 업무 현황의 변경사항 화면이 먼저 열립니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
@@ -39,12 +38,12 @@
       <a id="image-update-guide" href="https://github.com/imueRoid/court-monitor/blob/main/server/SYNOLOGY.md#docker-실행-환경이-바뀌었을-때" target="_blank" rel="noreferrer" hidden>Docker 이미지 업데이트 방법 ↗</a>
     </section>
     <div id="dashboard-tabs" class="dashboard-tabs" role="tablist" aria-label="사건 일정 관리">
-      <button id="dashboard-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-panel">사건 관리</button>
       <button id="workspace-tab" type="button" role="tab" aria-selected="false" aria-controls="workspace-panel" tabindex="-1" hidden>업무 현황</button>
+      <button id="dashboard-tab" type="button" role="tab" aria-selected="false" aria-controls="dashboard-panel" tabindex="-1">사건 관리</button>
       <button id="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel" tabindex="-1">설정</button>
     </div>
     <div id="notice" class="notice" role="status">서버에 연결하는 중입니다.</div>
-    <section id="dashboard-panel" role="tabpanel" aria-labelledby="dashboard-tab" tabindex="0">
+    <section id="dashboard-panel" role="tabpanel" aria-labelledby="dashboard-tab" tabindex="0" hidden>
       <div id="google-setup"></div>
       <section class="metrics"><article><span>진행 사건</span><strong id="total">0</strong></article><article><span>자동 확인 중</span><strong id="monitoring">0</strong></article><article><span>주문 확인 대기</span><strong id="waiting">0</strong></article><article><span>캘린더 반영 대기</span><strong id="pending">0</strong></article></section>
       <section class="card"><h2>사건 등록</h2><form id="case-form" autocomplete="off">

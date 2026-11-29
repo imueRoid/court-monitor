@@ -272,8 +272,7 @@ class MonitorApp(tk.Tk):
     def _show_changelog(self):
         messagebox.showinfo(
             f"v{VERSION} 변경 내역",
-            "NAS 웹 버전에 변경사항, 기일 충돌, 조회·캘린더 오류를 모아 보는 업무 현황을 추가했습니다.\n"
-            "NAS 사건 상세에서 송달·제출 기록, 자동 일정의 기한 계산 근거, 심급별 사건 이력을 확인할 수 있습니다.",
+            "NAS 웹 버전에 로그인하면 업무 현황의 변경사항 화면이 먼저 열립니다.",
             parent=self,
         )
 

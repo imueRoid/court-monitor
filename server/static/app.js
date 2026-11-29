@@ -6,7 +6,7 @@ const dashboardTab = $("dashboard-tab");
 const workspaceTab = $("workspace-tab");
 const settingsTab = $("settings-tab");
 const finishedTab = $("finished-tab");
-let activeDashboardTab = dashboardTab;
+let activeDashboardTab;
 let searchTimer;
 let caseReload;
 
@@ -16,7 +16,7 @@ function setCalendarConfigured(configured) {
 }
 
 function placeGoogleCard() {
-  if (state.calendarConfigured === null) return;
+  if (state.calendarConfigured === null || !activeDashboardTab) return;
   const onDashboard = activeDashboardTab === dashboardTab && !state.calendarConfigured;
   const destination = $(onDashboard ? "google-setup" : "google-settings");
   const card = $("google-card");
@@ -67,14 +67,13 @@ function selectCaseTab(tab, {load = true} = {}) {
   if(load && state.config)reload().catch(error=>notice(error.message,true));
 }
 
-const selectDashboardTab = bindTabs([dashboardTab, workspaceTab, settingsTab], tab => {
+const selectDashboardTab = bindTabs([workspaceTab, dashboardTab, settingsTab], tab => {
   activeDashboardTab = tab;
   placeGoogleCard();
   if (tab === workspaceTab) void reloadWorkspace();
 });
 const selectCaseViewTab = bindTabs([$("ongoing-tab"), finishedTab], selectCaseTab);
 const googleResult = new URLSearchParams(location.search).get("google");
-if (["error", "cancelled"].includes(googleResult)) selectDashboardTab(settingsTab);
 
 const node = (tag,text,cls) => {const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;};
 const fmt = stamp => stamp ? new Intl.DateTimeFormat("ko-KR",{timeZone:state.config?.timezone||"Asia/Seoul",dateStyle:"short",timeStyle:"short"}).format(new Date(stamp*1000)) : "—";
@@ -400,6 +399,10 @@ window.addEventListener("DOMContentLoaded", async () => {
     workspaceTab.hidden = !config.case_workspace;
     state.csrf = config.csrf_token;
     setCalendarConfigured(config.calendar_configured);
+    if (!activeDashboardTab) {
+      const firstTab = config.case_workspace ? workspaceTab : dashboardTab;
+      selectDashboardTab(["error", "cancelled"].includes(googleResult) ? settingsTab : firstTab);
+    }
     $("diagnostics-card").hidden = !config.diagnostics_available;
     $("default-lawyer-card").hidden = typeof config.lawyer_name !== "string";
     $("default-lawyer-name").value = config.lawyer_name ?? "";
