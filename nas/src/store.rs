@@ -1,7 +1,10 @@
 use crate::{
     config::Settings,
     court::category,
-    domain::{at_hour, event_payload, local, schedule, stamp, tomorrow, Hearing, Observation},
+    domain::{
+        at_hour, calendar_description, event_payload, local, schedule, stamp, tomorrow, Hearing,
+        Observation,
+    },
 };
 use anyhow::{anyhow, Result};
 use chrono::Timelike;
@@ -31,6 +34,8 @@ pub struct CaseInput {
     pub court: String,
     pub case_number: String,
     pub party: String,
+    #[serde(default)]
+    pub representative: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -127,6 +132,10 @@ impl Store {
             if !has_column {
                 db.execute("ALTER TABLE cases ADD COLUMN detail_refresh_at REAL NOT NULL DEFAULT 0", [])?;
             }
+            let has_representative = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='representative')", [], |r| r.get::<_, bool>(0))?;
+            if !has_representative {
+                db.execute("ALTER TABLE cases ADD COLUMN representative TEXT NOT NULL DEFAULT ''", [])?;
+            }
             Ok(())
         })?;
         Ok(this)
@@ -169,10 +178,16 @@ impl Store {
             for case in cases {
                 let values = params![case.court, case.case_number, case.party];
                 let existing = db.query_row("SELECT id FROM cases WHERE court=?1 AND case_number=?2 AND party=?3", values, |r| r.get(0)).optional()?;
-                let id = if let Some(id) = existing { id } else {
+                let id = if let Some(id) = existing {
+                    if let Some(name) = &case.representative {
+                        db.execute("UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND representative!=?1",
+                            params![name, at, id])?;
+                    }
+                    id
+                } else {
                     let id = hex::encode(random::<16>()?);
-                    db.execute("INSERT INTO cases (id,court,case_number,party,next_check,created) VALUES (?1,?2,?3,?4,?5,?5)",
-                        params![id,case.court,case.case_number,case.party,at])?;
+                    db.execute("INSERT INTO cases (id,court,case_number,party,next_check,created,representative) VALUES (?1,?2,?3,?4,?5,?5,?6)",
+                        params![id,case.court,case.case_number,case.party,at,case.representative.as_deref().unwrap_or_default()])?;
                     id
                 };
                 ids.push(id);
@@ -198,6 +213,15 @@ impl Store {
             Ok(db.execute(
                 "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
                 params![now(), id],
+            )? != 0)
+        })
+    }
+
+    pub fn set_representative(&self, id: &str, name: &str) -> Result<bool> {
+        self.write(|db| {
+            Ok(db.execute(
+                "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3",
+                params![name, now(), id],
             )? != 0)
         })
     }
@@ -339,7 +363,7 @@ impl Store {
                 &observed.case_category
             };
             cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
-                "party":row.get::<_,String>("party")?,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
+                "party":row.get::<_,String>("party")?,"representative":row.get::<_,String>("representative")?,"active":row.get::<_,i64>("active")?,"state":row.get::<_,String>("state")?,
                 "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
@@ -362,12 +386,13 @@ impl Store {
 
     pub fn export(&self) -> Result<Value> {
         let db = self.connection()?;
-        let mut stmt = db.prepare("SELECT court,case_number,party,snapshot,last_checked FROM cases ORDER BY created DESC,id DESC")?;
+        let mut stmt = db.prepare("SELECT court,case_number,party,snapshot,last_checked,representative FROM cases ORDER BY created DESC,id DESC")?;
         let mut rows = stmt.query([])?;
         let mut cases = Vec::new();
         while let Some(row) = rows.next()? {
             let observed = Observation::read(&row.get::<_, String>(3)?)?;
-            cases.push(json!({"query":{"court":row.get::<_,String>(0)?,"case_number":row.get::<_,String>(1)?,"party":row.get::<_,String>(2)?},
+            cases.push(json!({"query":{"court":row.get::<_,String>(0)?,"case_number":row.get::<_,String>(1)?,"party":row.get::<_,String>(2)?,
+                "representative":row.get::<_,String>(5)?},
                 "summary":observed.summary,"last_checked":row.get::<_,Option<f64>>(4)?}));
         }
         Ok(json!({"exported_at":now(),"cases":cases}))
@@ -446,10 +471,12 @@ impl Store {
 
     pub fn complete(&self, job: &CaseJob, mut o: Observation, at: f64, s: &Settings) -> Result<()> {
         self.write(|db| {
-            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
-                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
-            let Some((manual,day,count,count_day,snapshot)) = row else { return Ok(()); };
-            o.retain_judgment(&Observation::read(&snapshot)?);
+            let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative FROM cases WHERE id=?1 AND lease_token=?2",
+                params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+            let Some((manual,day,count,count_day,snapshot,representative)) = row else { return Ok(()); };
+            let previous = Observation::read(&snapshot)?;
+            o.retain_judgment(&previous);
+            o.opponent_filings.extend(previous.opponent_filings);
             let moment = local(at,s.timezone);
             let plan = schedule(s,moment,&o,&day,count,&count_day);
             let due = if manual {Some(at)} else {plan.next};
@@ -459,6 +486,12 @@ impl Store {
             let signatures: BTreeSet<_> = o.hearings.iter().map(Hearing::signature).collect();
             for hearing in o.calendar_hearings(moment) {
                 observe_event(db, job, hearing, &o, &signatures, moment)?;
+            }
+            if let Some(docket) = o.docket.as_ref().filter(|_| o.warnings.is_empty()) {
+                let today = local(at, chrono_tz::Asia::Seoul).date_naive();
+                for reminder in docket.reminders(&job.number, &o.case_category, &representative, today) {
+                    observe_reminder(db, job, reminder, at)?;
+                }
             }
             let mut stmt = db.prepare("SELECT * FROM events WHERE case_id=?1")?;
             let events = stmt.query_map([&job.id], event_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -580,7 +613,7 @@ fn observe_event(
             db.prepare("SELECT * FROM events WHERE case_id=?1 AND start_ts>?2 ORDER BY start_ts")?;
         for e in stmt.query_map(params![case.id, at], event_row)? {
             let event = e?;
-            if !actual.contains(&event.signature) {
+            if !event.signature.starts_with("reminder|") && !actual.contains(&event.signature) {
                 existing = Some(event);
                 break;
             }
@@ -608,13 +641,81 @@ fn observe_event(
     ) else {
         return Ok(());
     };
-    let Some(start) = hearing.moment(moment.timezone()) else {
+    write_event(
+        db,
+        case,
+        &hearing,
+        moment.timezone(),
+        &hearing.signature(),
+        payload,
+        existing,
+        at,
+    )
+}
+
+fn observe_reminder(
+    db: &Connection,
+    case: &CaseJob,
+    reminder: crate::domain::docket::Reminder,
+    at: f64,
+) -> Result<()> {
+    let hearing = Hearing {
+        day: reminder.date.to_string(),
+        kind: reminder.kind.into(),
+        clock: "08:00".into(),
+        ..Default::default()
+    };
+    let zone = chrono_tz::Asia::Seoul;
+    let Some(mut payload) = event_payload(
+        &case.id,
+        &case.court,
+        &case.number,
+        &case.party,
+        &hearing,
+        &Observation::default(),
+        zone,
+    ) else {
+        return Ok(());
+    };
+    let description = payload["description"].as_str().unwrap_or_default();
+    let basis = calendar_description(&reminder.basis.lines().map(String::from).collect::<Vec<_>>());
+    payload["description"] = json!(format!("{description}<br><br>{basis}"));
+    payload["location"] = json!("");
+    let existing = db
+        .query_row(
+            "SELECT * FROM events WHERE case_id=?1 AND signature=?2",
+            params![case.id, reminder.signature],
+            event_row,
+        )
+        .optional()?;
+    write_event(
+        db,
+        case,
+        &hearing,
+        zone,
+        &reminder.signature,
+        payload,
+        existing,
+        at,
+    )
+}
+
+fn write_event(
+    db: &Connection,
+    case: &CaseJob,
+    hearing: &Hearing,
+    zone: Tz,
+    signature: &str,
+    payload: Value,
+    existing: Option<Event>,
+    at: f64,
+) -> Result<()> {
+    let Some(start) = hearing.moment(zone) else {
         return Ok(());
     };
     let text = serde_json::to_string(&payload)?;
     let digest = hash(&text);
-    let signature = hearing.signature();
-    let hearing = serde_json::to_string(&hearing)?;
+    let hearing = serde_json::to_string(hearing)?;
     if let Some(event) = existing {
         if event.hash != digest || event.signature != signature {
             db.execute("UPDATE events SET signature=?1,hearing=?2,start_ts=?3,payload=?4,payload_hash=?5,next_sync=?6,last_error='',failures=0 WHERE id=?7",
@@ -665,6 +766,100 @@ fn append_text(value: &Value, text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_follow_ups_keep_reminders_separate_from_rescheduled_hearings() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at =
+            chrono::DateTime::parse_from_rfc3339("2026-11-29T09:00:00+09:00")?.timestamp() as f64;
+        let id = store
+            .import(&[CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026나1".into(),
+                party: "가상당사자".into(),
+                representative: Some("김가상".into()),
+            }])?
+            .remove(0);
+        assert_eq!(
+            store.export()?["cases"][0]["query"]["representative"],
+            "김가상"
+        );
+        let general = json!({"dlt_aplntCttLst":[{"btprtDvsNm":"원고"}]});
+        let progress = json!({"dlt_csProgCtt":[
+            {"progYmd":"20261109","progCtt":"원고 소송대리인 김가상에게 항소기록접수통지서 송달","progRslt":"2026.11.10 도달"},
+            {"progYmd":"20261125","progCtt":"원고 소송대리인 김가상에게 보정명령 송달","progRslt":"2026.11.28 도달"},
+            {"progYmd":"20261127","progCtt":"피고 준비서면 제출"}
+        ]});
+        let (docket, filing_dates) = crate::domain::docket::Docket::observe(
+            &general,
+            Some(&progress),
+            "가상당사자",
+            "원고",
+            "민사",
+        );
+        let observed = |upcoming: &str, filings: BTreeSet<String>| Observation {
+            case_category: "민사".into(),
+            docket: Some(docket.clone()),
+            opponent_filings: filings,
+            hearings: ["2026-11-20", upcoming]
+                .into_iter()
+                .map(|day| Hearing {
+                    day: day.into(),
+                    clock: "14:00".into(),
+                    kind: "변론".into(),
+                    ..Hearing::default()
+                })
+                .collect(),
+            ..Observation::default()
+        };
+        let complete = |at, observed| -> Result<()> {
+            store.write(|db| {
+                db.execute("UPDATE cases SET next_check=0 WHERE id=?1", [&id])?;
+                Ok(())
+            })?;
+            let job = store.claim_case(at, &settings)?.expect("queued case");
+            store.complete(&job, observed, at, &settings)
+        };
+        let read = |signature: &str| -> Result<(Value, Value)> {
+            let event = store
+                .events(&id)?
+                .into_iter()
+                .find(|row| {
+                    row["signature"]
+                        .as_str()
+                        .is_some_and(|value| value.starts_with(signature))
+                })
+                .expect("calendar event");
+            let payload = serde_json::from_str(event["payload"].as_str().unwrap())?;
+            Ok((event["id"].clone(), payload))
+        };
+
+        complete(at, observed("2026-12-09", filing_dates))?;
+        assert_eq!(store.events(&id)?.len(), 3);
+        let (correction, payload) = read("reminder|correction")?;
+        assert_eq!(payload["start"]["dateTime"], "2026-12-05T08:00:00+09:00");
+        let (appeal, payload) = read("reminder|appeal")?;
+        assert_eq!(payload["start"]["dateTime"], "2026-12-21T08:00:00+09:00");
+        let (hearing, payload) = read("2026-12-09|변론")?;
+        assert!(payload["description"]
+            .as_str()
+            .unwrap()
+            .contains("상대측 준비서면 제출됨"));
+
+        complete(at + 60.0, observed("2026-12-10", BTreeSet::new()))?;
+        assert_eq!(store.events(&id)?.len(), 3);
+        assert_eq!(read("reminder|correction")?.0, correction);
+        assert_eq!(read("reminder|appeal")?.0, appeal);
+        let (moved, payload) = read("2026-12-10|변론")?;
+        assert_eq!(moved, hearing);
+        assert!(payload["description"]
+            .as_str()
+            .unwrap()
+            .contains("상대측 준비서면 제출됨"));
+        Ok(())
+    }
     use crate::domain::UNKNOWN;
 
     #[test]
@@ -679,6 +874,7 @@ mod tests {
                     court: "가상법원".into(),
                     case_number: format!("2024가단{n}"),
                     party: "가상당사자".into(),
+                    representative: None,
                 })
                 .collect::<Vec<_>>(),
         )?;
@@ -750,6 +946,7 @@ mod tests {
                     court: "가상법원".into(),
                     case_number: format!("2024가단{number}"),
                     party: "가상당사자".into(),
+                    representative: None,
                 })
                 .collect::<Vec<_>>(),
         )?;
@@ -803,6 +1000,7 @@ mod tests {
             court: "가상법원".into(),
             case_number: "2024가단10".into(),
             party: "가상당사자".into(),
+            representative: None,
         }])?;
         let id = &ids[0];
         let at = now();

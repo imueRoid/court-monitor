@@ -8,6 +8,9 @@ use std::{
     sync::LazyLock,
 };
 
+#[path = "docket.rs"]
+pub mod docket;
+
 pub const UNKNOWN: &str = "확인되지 않음";
 pub const UNKNOWN_APPEAL: &str = "제기 내역 확인되지 않음";
 pub const NO_APPEAL: &str = "제기 내역 없음";
@@ -100,6 +103,10 @@ pub struct Observation {
     pub warnings: Vec<String>,
     pub case_category: String,
     pub party_role: String,
+    #[serde(skip)]
+    pub docket: Option<docket::Docket>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub opponent_filings: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -647,6 +654,19 @@ pub fn event_payload(
     if !h.result.is_empty() {
         lines.push(format!("기일 결과: {}", h.result));
     }
+    if o.hearings
+        .iter()
+        .rev()
+        .find(|previous| previous.day < h.day)
+        .is_some_and(|previous| {
+            o.opponent_filings
+                .range(previous.day.clone()..h.day.clone())
+                .next()
+                .is_some()
+        })
+    {
+        lines.push("상대측 준비서면 제출됨".into());
+    }
     if h.kind == "선고" && o.order() && day(o.text("선고일자")) == h.day {
         title = format!("[선고·주문 확인] {court} {number}");
         lines.extend([
@@ -668,15 +688,7 @@ pub fn event_payload(
             ),
         ]);
     }
-    let description = lines
-        .iter()
-        .map(|line| {
-            html_escape::encode_text(line)
-                .replace('"', "&quot;")
-                .replace('\'', "&#x27;")
-        })
-        .collect::<Vec<_>>()
-        .join("<br>");
+    let description = calendar_description(&lines);
     let (start, end) = if h.clock.is_empty() {
         let end = NaiveDate::parse_from_str(&h.day, "%Y-%m-%d")
             .ok()?
@@ -695,6 +707,18 @@ pub fn event_payload(
         json!({"summary":title,"description":description,"location":if h.location.is_empty(){court}else{&h.location},
         "visibility":"private","extendedProperties":{"private":{"app":"court-monitor","case_id":id}},"start":start,"end":end}),
     )
+}
+
+pub fn calendar_description(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| {
+            html_escape::encode_text(line)
+                .replace('"', "&quot;")
+                .replace('\'', "&#x27;")
+        })
+        .collect::<Vec<_>>()
+        .join("<br>")
 }
 
 #[cfg(test)]

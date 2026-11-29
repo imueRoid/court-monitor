@@ -802,6 +802,7 @@ mod tests {
             court: "가상법원".into(),
             case_number: "2024가합1".into(),
             party: "가상당사자".into(),
+            representative: None,
         }])?;
         let time = now();
         let case = store.claim_case(time, &settings)?.expect("queued case");

@@ -100,7 +100,9 @@ class MonitorApp(tk.Tk):
         heading = ttk.Frame(outer)
         heading.pack(anchor="w")
         ttk.Label(heading, text="사건 일정 관리", font=("맑은 고딕", 22, "bold")).pack(side="left")
-        ttk.Label(heading, text=f"v{VERSION}", font=("맑은 고딕", 10)).pack(side="left", anchor="s", padx=(8, 0), pady=(0, 3))
+        ttk.Button(heading, text=f"v{VERSION}", command=self._show_changelog).pack(
+            side="left", anchor="s", padx=(8, 0), pady=(0, 3)
+        )
         ttk.Label(outer, text="PC에서 사건을 확인하고 Google Calendar에 기일과 선고 결과를 반영합니다.").pack(anchor="w", pady=(4, 12))
         self.update_banner = ttk.Frame(outer)
         self.update_notice = tk.StringVar()
@@ -264,6 +266,14 @@ class MonitorApp(tk.Tk):
                 self.events.put(("update", (None, True)))
 
         threading.Thread(target=run, name="desktop-update", daemon=True).start()
+
+    def _show_changelog(self):
+        messagebox.showinfo(
+            f"v{VERSION} 변경 내역",
+            "• 프로그램 이름 옆 버전 번호를 눌러 변경 내역을 열 수 있습니다.\n\n"
+            "NAS 웹 버전에는 보정명령·보정권고, 상대방 서류 메모, 항소이유서 일정이 추가되었습니다.",
+            parent=self,
+        )
 
     def _show_update_result(self, version, failed):
         self._checking_update = False

@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS cases (
     verdict_day TEXT NOT NULL DEFAULT '', verdict_count INTEGER NOT NULL DEFAULT 0,
     verdict_count_day TEXT NOT NULL DEFAULT '', manual INTEGER NOT NULL DEFAULT 0,
     lease_until REAL NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
-    UNIQUE(court, case_number, party));
+    representative TEXT NOT NULL DEFAULT '', UNIQUE(court, case_number, party));
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES cases(id), signature TEXT NOT NULL,
     hearing TEXT NOT NULL, start_ts REAL NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL,

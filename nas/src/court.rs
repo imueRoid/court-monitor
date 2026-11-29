@@ -458,6 +458,10 @@ fn snapshot(
         party_role: party_role(party, category, data),
         ..Default::default()
     };
+    let (docket, opponent_filings) =
+        domain::docket::Docket::observe(data, progress, party, &o.party_role, category);
+    o.docket = Some(docket);
+    o.opponent_filings = opponent_filings;
     for basic in
         std::iter::once(&data["dma_csBasCtt"]).chain(progress.map(|data| &data["dma_csBasCtt"]))
     {
