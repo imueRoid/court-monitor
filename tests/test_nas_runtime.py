@@ -144,6 +144,16 @@ class NativeNasTests(unittest.TestCase):
                     "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
                     "token_uri": "https://oauth2.googleapis.com/token"})
                 headers = {"X-CSRF-Token": bootstrap["csrf_token"], "Origin": base}
+                lawyer_url = base + "/api/settings/lawyer"
+                self.assertEqual(session.post(lawyer_url, json={"name":"가상변호사"},
+                    timeout=2).status_code, 403)
+                self.assertEqual(session.post(lawyer_url, headers=headers, json={"name":"  "},
+                    timeout=2).status_code, 422)
+                saved = session.post(lawyer_url, headers=headers, json={"name":" 가상변호사 "}, timeout=2)
+                self.assertEqual(saved.json()["lawyer_name"], "가상변호사")
+                self.assertEqual(session.get(base + "/api/bootstrap", timeout=2).json()["lawyer_name"], "가상변호사")
+                self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["cases"][0]["lawyer_name"],
+                    "가상대리인")
                 connected = session.post(base + "/api/google/start", headers=headers,
                     json={"redirect_uri": redirect_uri}, timeout=3)
                 self.assertEqual(connected.status_code, 200)

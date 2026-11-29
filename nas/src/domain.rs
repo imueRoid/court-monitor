@@ -107,9 +107,23 @@ pub struct Observation {
     pub docket: Option<docket::Docket>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counsel: Option<docket::counsel::Counsel>,
+    #[serde(skip)]
+    pub party_attorneys: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub higher_cases: BTreeSet<CaseReference>,
+    #[serde(skip)]
+    pub higher_case_party: Option<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub registered_higher_cases: BTreeSet<CaseReference>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub opponent_filings: BTreeSet<String>,
     pub awaiting_judgment_service: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CaseReference {
+    pub court: String,
+    pub number: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

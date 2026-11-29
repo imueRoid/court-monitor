@@ -6,7 +6,8 @@
 .pagination button:disabled{cursor:default}
 .case-expanded,.case-detail-row,.case-detail-row:hover{background:#f0f7f4}
 .case-detail-row>td{padding:0 12px 16px}
-.case-detail-row #detail-card{margin:0;padding:20px;border-color:#c7ded3}
+.table-wrap{container-type:inline-size}
+.case-detail-row #detail-card{margin:0;padding:20px;border-color:#c7ded3;position:sticky;inset-inline-start:0;width:calc(100cqi - 24px)}
 .case-link[aria-expanded="true"]{font-weight:700;text-decoration:underline}
 .case-link:focus-visible{outline:2px solid #27755d;outline-offset:4px}
 .selection-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 14px}
@@ -24,9 +25,18 @@
 #representative-scope form{display:flex;flex-wrap:wrap;justify-content:flex-end}
 #changelog ul{padding-inline-start:20px;line-height:1.7}
 #changelog form{display:block;margin-left:auto}
-#representative-settings{margin-top:16px}
-#representative-form{grid-template-columns:minmax(140px,320px) auto;justify-content:start}
-@media(max-width:540px){#representative-form{grid-template-columns:1fr}}
+#representative-settings{margin-bottom:16px;overflow-wrap:anywhere}
+#representative-settings[open] summary{margin-bottom:4px}
+#representative-evidence{margin:6px 0}
+.lawyer-form{width:min(100%,20rem);grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.lawyer-form label,.lawyer-form input{min-width:0}
+.lawyer-form input,.lawyer-form button{min-height:44px}
+@media(max-width:540px){
+  .case-detail-row>td{padding-inline:6px}
+  .case-detail-row #detail-card{width:calc(100cqi - 12px)}
+  .lawyer-form input{font-size:16px;padding:8px}
+  .lawyer-form button{padding:8px 10px;white-space:nowrap}
+}
 #image-update-guide{color:#68450f;font-weight:600;text-underline-offset:3px}
 .progress-entries{list-style:none;margin:12px 0 0;padding:0}
 .progress-entries li{display:grid;grid-template-columns:100px minmax(0,1fr);gap:6px 14px;border-top:1px solid #e1e8e4;padding:12px 0;white-space:pre-wrap;overflow-wrap:anywhere}

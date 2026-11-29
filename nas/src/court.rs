@@ -117,11 +117,21 @@ fn qualified_name(value: &Value) -> String {
         .collect()
 }
 
+pub(crate) fn name_matches_mask(masked: &str, full: &str) -> bool {
+    let hidden = |ch: char| "○●□*＊".contains(ch);
+    masked.chars().count() == full.chars().count()
+        && masked.chars().any(hidden)
+        && masked.chars().any(|ch| !hidden(ch))
+        && masked
+            .chars()
+            .zip(full.chars())
+            .all(|(a, b)| a == b || hidden(a))
+}
+
 fn find_role(party: &str, candidates: Vec<(String, String)>) -> Option<String> {
     if party.is_empty() {
         return None;
     }
-    let masked = |ch: char| "○●□*＊".contains(ch);
     let exact = candidates
         .iter()
         .filter(|(name, role)| name == party && !role.is_empty())
@@ -130,16 +140,7 @@ fn find_role(party: &str, candidates: Vec<(String, String)>) -> Option<String> {
     let roles = if exact.is_empty() {
         candidates
             .iter()
-            .filter(|(name, role)| {
-                !role.is_empty()
-                    && name.chars().count() == party.chars().count()
-                    && name.chars().any(masked)
-                    && name.chars().any(|c| !masked(c))
-                    && name
-                        .chars()
-                        .zip(party.chars())
-                        .all(|(a, b)| masked(a) || a == b)
-            })
+            .filter(|(name, role)| !role.is_empty() && name_matches_mask(name, party))
             .map(|(_, role)| role.as_str())
             .collect()
     } else {
@@ -158,7 +159,12 @@ fn party_role(party: &str, cat: &str, data: &Value) -> String {
     let party = qualified_name(&json!(party));
     let basic = &data["dma_csBasCtt"];
     let official = items(&data["dlt_btprtCttLst"])
-        .map(|row| (qualified_name(&row["btprtNm"]), plain(&row["btprtDvsNm"])))
+        .map(|row| {
+            (
+                qualified_name(first(row, &["btprtNmOrg", "btprtNm"])),
+                plain(&row["btprtDvsNm"]),
+            )
+        })
         .collect();
     if let Some(role) = find_role(&party, official) {
         return role;
@@ -188,7 +194,10 @@ fn party_role(party: &str, cat: &str, data: &Value) -> String {
                 "피고인"
             };
             options.push((
-                qualified_name(first(row, &["btprtNmOrg", "btprtNm", "acsNm"])),
+                qualified_name(first(
+                    row,
+                    &["acsdFullNm", "btprtNmOrg", "btprtNm", "acsNm"],
+                )),
                 role.to_owned(),
             ));
         }
@@ -216,6 +225,122 @@ fn official_number(value: &Value, kinds: &HashMap<String, String>) -> String {
     } else {
         format!("{}{kind}{serial}", &raw[..4])
     }
+}
+
+fn higher_kind(source: &str, target: &str) -> bool {
+    match target {
+        "나" => matches!(
+            source,
+            "가합" | "가단" | "가소" | "재가합" | "재가단" | "재가소"
+        ),
+        "노" => matches!(
+            source,
+            "고합" | "고단" | "고정" | "재고합" | "재고단" | "재고정"
+        ),
+        "누" => matches!(
+            source,
+            "구" | "구합" | "구단" | "재구" | "재구합" | "재구단"
+        ),
+        "르" => matches!(source, "드합" | "드단" | "재드합" | "재드단"),
+        "다" => matches!(source, "나" | "재나" | "가합" | "가단" | "가소"),
+        "도" => matches!(source, "노" | "재노" | "고합" | "고단" | "고정"),
+        "두" => matches!(source, "누" | "재누" | "구합" | "구단"),
+        "므" => matches!(source, "르" | "재르" | "드합" | "드단"),
+        "후" => matches!(source, "허" | "재허"),
+        "루" | "브" | "로" | "라" | "보로" | "치로" | "전로" | "감로" | "정로" | "동오" => {
+            !matches!(
+                source,
+                "다" | "도"
+                    | "두"
+                    | "므"
+                    | "후"
+                    | "루"
+                    | "브"
+                    | "로"
+                    | "라"
+                    | "보로"
+                    | "치로"
+                    | "전로"
+                    | "감로"
+                    | "정로"
+                    | "동오"
+                    | "무"
+                    | "스"
+                    | "모"
+                    | "마"
+                    | "보모"
+                    | "치모"
+                    | "전모"
+                    | "감모"
+                    | "정모"
+                    | "동도"
+            )
+        }
+        "마" => source == "라",
+        "무" => source == "루",
+        "스" => source == "브",
+        "모" => source == "로",
+        "보모" => source == "보로",
+        "치모" => source == "치로",
+        "전모" => source == "전로",
+        "감모" => source == "감로",
+        "정모" => source == "정로",
+        "동도" => source == "동오",
+        _ => false,
+    }
+}
+
+fn higher_cases(
+    data: &Value,
+    progress: Option<&Value>,
+    current: &str,
+    kinds: &HashMap<String, String>,
+) -> BTreeSet<domain::CaseReference> {
+    let Some(source) = CASE.captures(current) else {
+        return BTreeSet::new();
+    };
+    let mut found = BTreeSet::new();
+    for response in std::iter::once(data).chain(progress) {
+        let basic = &response["dma_csBasCtt"];
+        let direct = [
+            (
+                first(basic, &["hcrtUserCsNo", "hcrtCsNo"]),
+                &basic["hcrtCortNm"],
+            ),
+            (
+                first(basic, &["apelUserCsNo", "apelCsNo"]),
+                &basic["apelCortNm"],
+            ),
+            (
+                first(basic, &["applUserCsNo", "applCsNo"]),
+                &basic["applCortNm"],
+            ),
+        ];
+        let rows = items(&response["dlt_inscrtDtsLst"]).map(|row| {
+            (
+                first(row, &["userCsNo", "csNo"]),
+                first(row, &["cortNm", "cortCd"]),
+            )
+        });
+        for (raw, court) in rows.chain(direct) {
+            let court = plain(court);
+            let candidate = official_number(raw, kinds);
+            let Ok(candidate) = number(&candidate) else {
+                continue;
+            };
+            if !court.is_empty()
+                && CASE
+                    .captures(&candidate)
+                    .is_some_and(|target| higher_kind(&source[2], &target[2]))
+            {
+                found.insert(domain::CaseReference {
+                    court,
+                    number: candidate,
+                });
+            }
+        }
+    }
+    found
 }
 
 fn party_finality(data: &Value, party: &str) -> String {
@@ -439,9 +564,14 @@ fn summarize(
         appeals.push(result);
     }
     let mut finality_day = [
-        domain::day(&plain(&basic["csCfmtnYmd"])),
+        domain::day(&plain(first(basic, &["csCfmtnYmd", "cfmtnYmd"]))),
         progress
-            .map(|value| domain::day(&plain(&value["dma_csBasCtt"]["csCfmtnYmd"])))
+            .map(|value| {
+                domain::day(&plain(first(
+                    &value["dma_csBasCtt"],
+                    &["csCfmtnYmd", "cfmtnYmd"],
+                )))
+            })
             .unwrap_or_default(),
         party_finality(data, party),
     ]
@@ -506,6 +636,8 @@ fn snapshot(
     });
     let category = category(current, task);
     let lookup_role = party_role(party, category, data);
+    let party_attorneys =
+        domain::docket::counsel::party_attorneys(data, party, &lookup_role, category == "형사");
     let counsel = domain::docket::counsel::identify(
         data,
         lawyer_name,
@@ -519,6 +651,25 @@ fn snapshot(
     let role = counsel
         .as_ref()
         .map_or(lookup_role.as_str(), |counsel| counsel.role.as_str());
+    let higher_case_party = match &counsel {
+        None => Some(party.to_owned()),
+        Some(counsel)
+            if counsel.client.chars().count() >= 2
+                && !counsel.client.chars().any(|c| "○●□*＊".contains(c)) =>
+        {
+            Some(counsel.client.clone())
+        }
+        Some(counsel)
+            if counsel.role == lookup_role
+                && name_matches_mask(
+                    &qualified_name(&json!(counsel.client)),
+                    &qualified_name(&json!(party)),
+                ) =>
+        {
+            Some(party.to_owned())
+        }
+        Some(_) => None,
+    };
     let (mut docket, opponent_filings) =
         domain::docket::Docket::observe(data, progress, client, role, category);
     if let Some(counsel) = &counsel {
@@ -536,6 +687,9 @@ fn snapshot(
             BTreeSet::new()
         },
         counsel,
+        party_attorneys,
+        higher_cases: higher_cases(data, progress, current, kinds),
+        higher_case_party,
         ..Default::default()
     };
     for basic in
@@ -941,7 +1095,7 @@ impl Court {
                 .await
             {
                 Ok((general, progress, warnings)) => {
-                    return Ok(snapshot(
+                    let mut observed = snapshot(
                         &general,
                         progress.as_ref(),
                         &self.kinds,
@@ -950,7 +1104,37 @@ impl Court {
                         party,
                         lawyer_name,
                         warnings,
-                    ))
+                    );
+                    observed.higher_cases = std::mem::take(&mut observed.higher_cases)
+                        .into_iter()
+                        .filter_map(|mut link| {
+                            let target = CASE.captures(&link.number)?;
+                            self.tasks.get(&target[2])?;
+                            if !self.courts.contains_key(&link.court) {
+                                let (name, _) =
+                                    self.courts.iter().find(|(_, code)| **code == link.court)?;
+                                link.court.clone_from(name);
+                            }
+                            Some(link)
+                        })
+                        .collect();
+                    if !observed.higher_cases.is_empty() {
+                        let links = observed
+                            .higher_cases
+                            .iter()
+                            .map(|link| format!("{} {}", link.court, link.number))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        observed.summary.insert("상소사건번호".into(), links);
+                        if [domain::UNKNOWN_APPEAL, domain::NO_APPEAL]
+                            .contains(&observed.text("상소제기 여부"))
+                        {
+                            observed
+                                .summary
+                                .insert("상소제기 여부".into(), "상소사건 확인됨".into());
+                        }
+                    }
+                    return Ok(observed);
                 }
                 Err(err) => {
                     let message = err.to_string();
@@ -1033,6 +1217,51 @@ impl Court {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_instance_rows_identify_appeals_complaints_and_supreme_court_cases() {
+        for (source, target, preceding, category) in [
+            ("2025가단1", "2026나2", "2025가단3", "CV"),
+            ("2025고단1", "2026노2", "2025가단3", "HG"),
+            ("2025카단1", "2026라2", "2025카단3", "KA"),
+            ("2025아1", "2026루2", "2025아3", "HS"),
+            ("2025라1", "2026마2", "2025카단3", "HJ"),
+            ("2025루1", "2026무2", "2025아3", "HJ"),
+            ("2025나1", "2026다2", "2025가단3", "CV"),
+            ("2025노1", "2026도2", "2025고단3", "HG"),
+        ] {
+            let data = json!({
+                "dma_csBasCtt": {"csUltmtDvsNm":"기각","csUltmtYmd":"20250102"},
+                "dlt_inscrtDtsLst":[
+                    {"cortNm":"가상법원","userCsNo":source},
+                    {"cortNm":"가상법원","userCsNo":preceding},
+                    {"cortCd":"000200","userCsNo":target},
+                    {"cortNm":"가상법원","userCsNo":""}
+                ],
+                "dlt_reltCsLst":[{"cortNm":"상급법원","userCsNo":target}]
+            });
+            let result = snapshot(
+                &data,
+                None,
+                &HashMap::new(),
+                category,
+                source,
+                "가상당사자",
+                vec![],
+            );
+            assert!(result.order());
+            assert_eq!(
+                result.higher_cases,
+                [domain::CaseReference {
+                    court: "000200".into(),
+                    number: target.into()
+                }]
+                .into()
+            );
+        }
+        let filing = json!({"dma_csBasCtt":{"acsApelPrpndYmd":"20260101"}});
+        assert!(higher_cases(&filing, None, "2025고단1", &HashMap::new()).is_empty());
+    }
 
     #[test]
     fn verified_firm_counsel_uses_the_courts_side_for_reminders_and_filings() {
