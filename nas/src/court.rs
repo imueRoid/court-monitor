@@ -498,23 +498,46 @@ fn snapshot(
     task: &str,
     current: &str,
     party: &str,
+    lawyer_name: &str,
     warnings: Vec<String>,
 ) -> Observation {
     static HEARING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(판결\s*선고(?:\s*기일)?|(?:선고|변론준비|변론|공판준비|공판|조정|심문|심리|화해)기일)(?:\s|\(|$)").unwrap()
     });
     let category = category(current, task);
+    let lookup_role = party_role(party, category, data);
+    let counsel = domain::docket::counsel::identify(
+        data,
+        lawyer_name,
+        party,
+        &lookup_role,
+        category == "형사",
+    );
+    let client = counsel
+        .as_ref()
+        .map_or(party, |counsel| counsel.client.as_str());
+    let role = counsel
+        .as_ref()
+        .map_or(lookup_role.as_str(), |counsel| counsel.role.as_str());
+    let (mut docket, opponent_filings) =
+        domain::docket::Docket::observe(data, progress, client, role, category);
+    if let Some(counsel) = &counsel {
+        docket.bind_counsel(counsel);
+    }
     let mut o = Observation {
-        summary: summarize(data, progress, current, party, kinds),
+        summary: summarize(data, progress, current, client, kinds),
         warnings,
         case_category: category.to_owned(),
-        party_role: party_role(party, category, data),
+        party_role: role.to_owned(),
+        docket: Some(docket),
+        opponent_filings: if lawyer_name.is_empty() || counsel.is_some() {
+            opponent_filings
+        } else {
+            BTreeSet::new()
+        },
+        counsel,
         ..Default::default()
     };
-    let (docket, opponent_filings) =
-        domain::docket::Docket::observe(data, progress, party, &o.party_role, category);
-    o.docket = Some(docket);
-    o.opponent_filings = opponent_filings;
     for basic in
         std::iter::once(&data["dma_csBasCtt"]).chain(progress.map(|data| &data["dma_csBasCtt"]))
     {
@@ -880,7 +903,13 @@ impl Court {
         self.post(&definition.action, Value::Object(body)).await
     }
 
-    pub async fn lookup(&mut self, court: &str, number: &str, party: &str) -> Result<Observation> {
+    pub async fn lookup(
+        &mut self,
+        court: &str,
+        number: &str,
+        party: &str,
+        lawyer_name: &str,
+    ) -> Result<Observation> {
         let parts = CASE.captures(number).context("사건번호를 확인하세요.")?;
         let (_year, kind, serial) = (&parts[1], &parts[2], &parts[3]);
         let court_code = self
@@ -919,6 +948,7 @@ impl Court {
                         &task,
                         number,
                         party,
+                        lawyer_name,
                         warnings,
                     ))
                 }
@@ -1003,6 +1033,61 @@ impl Court {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_firm_counsel_uses_the_courts_side_for_reminders_and_filings() {
+        let general = json!({
+            "dlt_btprtCttLst": [
+                {"btprtNm":"가상원고","btprtDvsNm":"원고"},
+                {"btprtNm":"가상피고","btprtDvsNm":"피고"}
+            ],
+            "dlt_agntCttLst":[{"agntDvsNm":"피고 소송대리인",
+                "agntNm":"법무법인 예시 (담당변호사: 김가상, 박가상)"}]
+        });
+        let progress = json!({"dlt_csProgCtt":[
+            {"progYmd":"20261124","progCtt":"원고 소송대리인 김가상에게 보정명령 송달","progRslt":"2026.11.25 도달"},
+            {"progYmd":"20261125","progCtt":"피고 소송대리인 법무법인 예시에게 보정명령 송달","progRslt":"2026.11.28 도달"},
+            {"progYmd":"20261126","progCtt":"원고 준비서면 제출"},
+            {"progYmd":"20261127","progCtt":"피고 준비서면 제출"}
+        ]});
+        let read = |name| {
+            super::snapshot(
+                &general,
+                Some(&progress),
+                &HashMap::new(),
+                "CV",
+                "2026가단10",
+                "가상원고",
+                name,
+                Vec::new(),
+            )
+        };
+        let observed = read("김가상");
+        assert_eq!(observed.counsel.as_ref().unwrap().client, "가상피고");
+        assert_eq!(observed.opponent_filings, ["2026-11-26".into()].into());
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let reminders = observed
+            .docket
+            .unwrap()
+            .reminders("2026가단10", "민사", "김가상", today);
+        assert_eq!(reminders.len(), 1);
+        assert_eq!(reminders[0].date.to_string(), "2026-12-05");
+        let unmatched = read("이가상");
+        assert!(unmatched.counsel.is_none());
+        assert!(unmatched.opponent_filings.is_empty());
+    }
+
+    fn snapshot(
+        data: &Value,
+        progress: Option<&Value>,
+        kinds: &HashMap<String, String>,
+        task: &str,
+        current: &str,
+        party: &str,
+        warnings: Vec<String>,
+    ) -> Observation {
+        super::snapshot(data, progress, kinds, task, current, party, "", warnings)
+    }
 
     #[test]
     fn official_party_finality_applies_to_the_registered_defendant() {

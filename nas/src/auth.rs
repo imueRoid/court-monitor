@@ -137,12 +137,13 @@ impl Auth {
         Ok(token)
     }
 
-    pub fn setup(&self, password: &str) -> Result<Option<String>> {
+    pub fn setup(&self, password: &str, lawyer_name: &str) -> Result<Option<String>> {
         self.store.write(|db| {
             if meta::<String>(db, "admin_password_hash")?.is_some() {
                 return Ok(None);
             }
             set_meta(db, "admin_password_hash", password_hash(password)?)?;
+            set_meta(db, "lawyer_name", lawyer_name)?;
             self.create_session(db, now()).map(Some)
         })
     }
@@ -203,5 +204,30 @@ impl Auth {
             "court_session={token}; Path=/; Max-Age={seconds}; HttpOnly; SameSite=Lax{secure}"
         ))
         .expect("session tokens are URL-safe")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_setup_saves_the_lawyer_name_with_the_admin_account() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("setup.sqlite3"))?;
+        let mut settings = Settings::from_env()?;
+        settings.password.clear();
+        let auth = Auth::new(store.clone(), &settings)?;
+        assert!(auth.setup("fixture-password", "김가상")?.is_some());
+        assert_eq!(
+            store.meta::<String>("lawyer_name")?.as_deref(),
+            Some("김가상")
+        );
+        assert!(auth.setup("other-password", "이가상")?.is_none());
+        assert_eq!(
+            store.meta::<String>("lawyer_name")?.as_deref(),
+            Some("김가상")
+        );
+        Ok(())
     }
 }

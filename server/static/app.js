@@ -214,13 +214,25 @@ function renderDetail(row) {
   detailCard.hidden = false;
   $("detail-title").textContent = `${row.court} ${row.case_number} · ${row.party}`;
   const representative = $("representative-settings");
-  representative.hidden = typeof row.representative !== "string";
+  const counsel = row.observed?.counsel;
+  representative.hidden = typeof row.lawyer_name !== "string";
   if (representative.dataset.caseId !== row.id) {
     representative.dataset.caseId = row.id;
-    representative.open = false;
+    representative.open = !counsel;
     $("representative-name").value = row.representative || "";
     $("representative-status").textContent = "";
+  } else if (representative.dataset.confirmed !== String(Boolean(counsel))) {
+    representative.open = !counsel;
   }
+  representative.dataset.confirmed = String(Boolean(counsel));
+  $("representative-heading").textContent = counsel ? `대리인 확인됨 · ${counsel.name}` : "대리인 정보 입력";
+  $("representative-evidence").textContent = counsel
+    ? [counsel.firm, counsel.client ? `${counsel.client} 대리` : "법원 명단에서 대리 관계 확인"].filter(Boolean).join(" · ")
+    : row.lawyer_name
+      ? row.refresh_pending
+        ? `${row.lawyer_name} 변호사의 대리 관계를 확인 중입니다.`
+        : `${row.lawyer_name} 변호사의 대리 관계를 확인하지 못했습니다. 이 사건의 변호사 실명을 입력하세요.`
+      : "법원에 등록된 변호사 실명을 입력하세요.";
   const stage = judgmentStage(row);
   const pending = stage === "decided" && row.refresh_pending ? " · 상소·확정 정보 조회 중" : "";
   const service = row.observed?.awaiting_judgment_service ? " · 판결문 송달 확인 중" : "";
@@ -318,14 +330,31 @@ $("case-search").addEventListener("compositionend",()=>{clearTimeout(searchTimer
 $("page-size").addEventListener("change",()=>{state.pageSize=Number($("page-size").value);state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));});
 for(const [id,step] of [["previous-page",-1],["next-page",1]])$(id).addEventListener("click",()=>{state.page=Math.max(1,Math.min(state.pages,state.page+step));state.selected=null;reload().catch(error=>notice(error.message,true));});
 $("case-form").addEventListener("submit",async event=>{event.preventDefault();$("add").disabled=true;try{await api("/cases",{court:$("court").value,case_number:$("case-number").value,party:$("party").value});$("case-number").value="";$("party").value="";await reload();}catch(error){notice(error.message,true);}finally{$("add").disabled=false;}});
+function chooseRepresentativeScope(name) {
+  const dialog = $("representative-scope");
+  $("representative-scope-text").textContent = `${name} 변호사를 이 사건에서만 확인할까요, 전체 사건의 기본 이름으로 적용할까요?`;
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue), {once: true}));
+}
+
 $("representative-form").addEventListener("submit", async event => {
   event.preventDefault();
   const id = state.selected;
+  const nameInput = $("representative-name");
+  const name = nameInput.value.trim();
   const button = event.currentTarget.querySelector("button");
   button.disabled = true;
   try {
-    await api(`/cases/${id}/representative`, {name: $("representative-name").value});
-    if (id === state.selected) $("representative-status").textContent = "저장했습니다. 송달 기록을 다시 조회합니다.";
+    const scope = name ? await chooseRepresentativeScope(name) : "one";
+    if (scope === "cancel") return;
+    await api(`/cases/${id}/representative`, {name, apply_all: scope === "all"});
+    if (id === state.selected) {
+      if (scope === "all") nameInput.value = "";
+      $("representative-status").textContent = scope === "all"
+        ? "기본 변호사 이름으로 저장했습니다. 사건별 대리 관계를 확인합니다."
+        : "저장했습니다. 법원 명단에서 대리 관계를 확인합니다.";
+    }
     await reload();
   } catch (error) {
     if (id === state.selected) $("representative-status").textContent = error.message;

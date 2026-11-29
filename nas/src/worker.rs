@@ -50,7 +50,11 @@ impl Worker {
         };
         self.last_request = at;
         let result = match self.client().await {
-            Ok(client) => client.lookup(&job.court, &job.number, &job.party).await,
+            Ok(client) => {
+                client
+                    .lookup(&job.court, &job.number, &job.party, &job.lawyer_name)
+                    .await
+            }
             Err(err) => Err(err),
         };
         if result.is_err() {
