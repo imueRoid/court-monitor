@@ -26,6 +26,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "case_activity.rs"]
+mod case_activity;
+pub use case_activity::ChangeFilter;
+
 #[derive(Clone)]
 pub struct Store {
     pub path: PathBuf,
@@ -47,6 +51,17 @@ pub enum CaseScope {
     All,
     Ongoing,
     Finished,
+}
+
+pub enum CaseSelector<'a> {
+    Search(&'a str),
+    Exact(&'a str),
+}
+
+impl<'a> From<&'a str> for CaseSelector<'a> {
+    fn from(query: &'a str) -> Self {
+        Self::Search(query)
+    }
 }
 
 #[derive(Debug)]
@@ -143,6 +158,11 @@ impl Store {
             if !has_origin {
                 db.execute("ALTER TABLE cases ADD COLUMN higher_case_origin TEXT NOT NULL DEFAULT ''", [])?;
             }
+            let has_source = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='reminder_source')", [], |r| r.get::<_, bool>(0))?;
+            if !has_source {
+                db.execute("ALTER TABLE events ADD COLUMN reminder_source TEXT NOT NULL DEFAULT ''", [])?;
+            }
+            case_activity::restore_case_links(db)?;
             Ok(())
         })?;
         Ok(this)
@@ -268,9 +288,9 @@ impl Store {
         })
     }
 
-    pub fn page(
+    pub fn page<'a>(
         &self,
-        query: &str,
+        selector: impl Into<CaseSelector<'a>>,
         page: usize,
         size: usize,
         scope: CaseScope,
@@ -322,11 +342,19 @@ impl Store {
             },
         )?;
         let db = conn.transaction()?;
-        let terms: Vec<String> = query.split_whitespace().map(fold).collect();
-        let mut predicates = vec![
-            "instr(searchable_text(c.court,c.case_number,c.party,c.snapshot),?)>0";
-            terms.len()
-        ];
+        let (mut predicates, terms) = match selector.into() {
+            CaseSelector::Search(query) => {
+                let terms: Vec<String> = query.split_whitespace().map(fold).collect();
+                (
+                    vec![
+                        "instr(searchable_text(c.court,c.case_number,c.party,c.snapshot),?)>0";
+                        terms.len()
+                    ],
+                    terms,
+                )
+            }
+            CaseSelector::Exact(id) => (vec!["c.id=?"], vec![id.to_owned()]),
+        };
         match scope {
             CaseScope::All => {}
             CaseScope::Ongoing => {
@@ -574,6 +602,8 @@ impl Store {
                 previous.summary.clear();
             }
             o.retain_judgment(&previous);
+            case_activity::record_changes(db, &job.id, &previous, &o, at)?;
+            case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
             o.registered_higher_cases = previous.registered_higher_cases;
             if !origin.is_empty() && crate::domain::docket::counsel::different_party_attorney(&o.party_attorneys, &default_lawyer) {
                 db.execute("UPDATE cases SET state='other_counsel',active=0,manual=0,snapshot=?1,last_checked=?2,next_check=NULL,
@@ -749,6 +779,11 @@ fn register_higher_cases(
                 &format!("상급심 자동 등록 · {} {}", link.court, link.number),
             )?;
         }
+        db.execute(
+            "INSERT OR IGNORE INTO case_links(parent_id,child_id)
+             SELECT ?1,id FROM cases WHERE court=?2 AND case_number=?3 AND party=?4 AND id!=?1",
+            params![job.id, link.court, link.number, party],
+        )?;
     }
     Ok(())
 }
@@ -876,7 +911,12 @@ fn observe_reminder(
         payload,
         existing,
         at,
-    )
+    )?;
+    if !reminder.source.is_empty() {
+        db.execute("UPDATE events SET reminder_source=?1 WHERE case_id=?2 AND signature=?3 AND reminder_source!=?1",
+            params![reminder.source,case.id,reminder.signature])?;
+    }
+    Ok(())
 }
 
 fn write_event(
