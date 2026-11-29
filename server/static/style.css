@@ -81,4 +81,5 @@
 .case-workspace-details summary{cursor:pointer;font-weight:700}
 .case-workspace-details .badge{margin-left:6px}
 #clear-exact-case,#progress-more{margin-bottom:10px}
+.progress-new{margin-inline-end:6px}
 @media(max-width:540px){.workspace-controls{align-items:flex-start}.workspace-controls .workspace-search{flex-basis:100%}.workspace-controls .workspace-search input{flex:1;min-width:0;font-size:16px}}

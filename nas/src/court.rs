@@ -118,7 +118,7 @@ fn qualified_name(value: &Value) -> String {
 }
 
 pub(crate) fn name_matches_mask(masked: &str, full: &str) -> bool {
-    let hidden = |ch: char| "○●□*＊".contains(ch);
+    let hidden = |ch: char| "○●□*＊◯〇◌×✕".contains(ch);
     masked.chars().count() == full.chars().count()
         && masked.chars().any(hidden)
         && masked.chars().any(|ch| !hidden(ch))

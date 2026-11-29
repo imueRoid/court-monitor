@@ -272,6 +272,7 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
     store.resume_no_hearing_cancelled_cases(crate::store::now(), &settings)?;
     store.initialize_regular_polling(crate::store::now(), &settings)?;
     store.initialize_higher_case_checks(crate::store::now(), &settings)?;
+    store.initialize_registered_counsel_checks(crate::store::now())?;
     let auth = Arc::new(Auth::new(store.clone(), &settings)?);
     let google = Arc::new(Google::new(store.clone(), settings.clone())?);
     let broker_cleanup = google.broker_enabled().then(|| {
