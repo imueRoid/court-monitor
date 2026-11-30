@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS case_links (
     child_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
     PRIMARY KEY(parent_id, child_id), CHECK(parent_id != child_id));
 CREATE INDEX IF NOT EXISTS case_links_child ON case_links(child_id);
+CREATE TABLE IF NOT EXISTS case_counterclaims (
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    court TEXT NOT NULL, main_number TEXT NOT NULL, counterclaim_number TEXT NOT NULL,
+    PRIMARY KEY(case_id, court, main_number, counterclaim_number));
 CREATE TABLE IF NOT EXISTS case_bulk_refresh (
     case_id TEXT PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE,
     outcome TEXT NOT NULL DEFAULT 'pending'

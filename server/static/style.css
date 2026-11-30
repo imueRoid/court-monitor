@@ -93,3 +93,10 @@
 #case-edit-form>.actions{justify-content:flex-end}
 @media(max-width:540px){#case-edit-form{grid-template-columns:minmax(0,1fr)}#case-edit-form input{font-size:16px}}
 @media(max-width:540px){.workspace-controls{align-items:flex-start}.workspace-controls .workspace-search{flex-basis:100%}.workspace-controls .workspace-search input{flex:1;min-width:0;font-size:16px}}
+
+#ecourt-import-form{grid-template-columns:minmax(0,1fr) auto}
+#ecourt-file{min-width:0;font-size:14px}
+#ecourt-results table{min-width:520px}
+#ecourt-results td{overflow-wrap:anywhere}
+.ecourt-actions{flex-wrap:wrap}
+@media(max-width:540px){#ecourt-import-form{grid-template-columns:minmax(0,1fr)}}

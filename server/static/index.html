@@ -5,6 +5,7 @@
   <title>사건 일정 관리</title><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/auth.css">
   <script src="/static/app.js" defer></script>
   <script src="/static/workspace.js" defer></script>
+  <script src="/static/ecourt-import.js" defer></script>
   <script src="/static/update.js" defer></script>
   <script src="/static/google.js" defer></script>
 </head>
@@ -14,7 +15,7 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>사건번호 옆 편집 버튼에서 법원, 사건번호, 조회용 당사자명과 대리인 정보를 수정할 수 있습니다.</li>
+      <li>설정에서 전자소송의 진행 중 사건 엑셀을 미리 보고 새 사건을 일괄 등록할 수 있습니다. 반소 번호는 본소 상세에 표시됩니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
@@ -159,6 +160,24 @@
       </section>
     </section>
     <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" tabindex="0" hidden>
+      <section class="card" id="ecourt-import-card" hidden aria-labelledby="ecourt-import-heading">
+        <h2 id="ecourt-import-heading">전자소송 엑셀 가져오기</h2>
+        <form id="ecourt-import-form">
+          <label>진행 중 사건 엑셀 파일<input id="ecourt-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></label>
+          <button type="submit" id="ecourt-preview">미리보기</button>
+        </form>
+        <p class="hint">전자소송에서 내려받은 .xlsx 파일을 선택하세요. 등록 여부는 법원과 사건번호로 비교합니다. 반소 번호는 연결할 본소를 확인한 뒤 본소 상세에 기록합니다.</p>
+        <p id="ecourt-import-status" role="status"></p>
+        <section id="ecourt-results" aria-label="엑셀 확인 결과" hidden>
+          <div class="table-wrap">
+            <table><thead><tr><th scope="col">엑셀 행</th><th scope="col">법원 / 사건번호</th><th scope="col">사건지위</th><th scope="col">조회용 당사자명</th><th scope="col">처리 결과</th></tr></thead><tbody id="ecourt-rows"></tbody></table>
+          </div>
+          <div class="actions ecourt-actions">
+            <button type="button" id="ecourt-register" hidden>새 사건 등록</button>
+            <button type="button" class="secondary" id="ecourt-more" hidden>결과 더 보기</button>
+          </div>
+        </section>
+      </section>
       <section class="card" id="default-lawyer-card" hidden aria-labelledby="default-lawyer-heading">
         <h2 id="default-lawyer-heading">기본 변호사 이름</h2>
         <form id="default-lawyer-form" class="lawyer-form">

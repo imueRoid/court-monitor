@@ -3,11 +3,15 @@ use crate::{
     court,
     diagnostics::{console, error_kind},
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
-    store::{CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase, Store},
+    store::{
+        read_ecourt_workbook, CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase, Store,
+        MAX_ECOURT_UPLOAD,
+    },
     web::{error, same_origin, App},
 };
 use anyhow::Result;
 use axum::{
+    body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
@@ -134,6 +138,11 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/password", post(password))
         .route("/api/settings/lawyer", post(default_lawyer))
         .route("/api/settings/hearing-gap", post(hearing_gap))
+        .route(
+            "/api/settings/ecourt-import/preview",
+            post(preview_ecourt_import),
+        )
+        .route("/api/settings/ecourt-import", post(commit_ecourt_import))
         .route("/api/workspace", get(workspace))
         .route("/api/workspace/changes", get(workspace_changes))
         .route("/api/cases", get(cases).post(add))
@@ -355,7 +364,7 @@ async fn bootstrap(
         Ok(Json(json!({"csrf_token":app.auth.csrf(&session.0),"timezone":s.timezone.name(),"session_days":s.session_days,
             "build":app.build,"diagnostics_available":true,"google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
-            "case_workspace":true,"case_editing":true,
+            "case_workspace":true,"case_editing":true,"ecourt_import":true,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -492,6 +501,37 @@ async fn add(State(app): State<Arc<App>>, Json(case): Json<CaseInput>) -> Reply<
     let case = validated(case)?;
     let ids = blocking(move || app.store.import(&[case])).await?;
     Ok(Json(json!({"id":ids[0]})))
+}
+
+async fn preview_ecourt_import(State(app): State<Arc<App>>, file: Bytes) -> Reply<Json<Value>> {
+    ecourt_import(app, file, false).await
+}
+
+async fn commit_ecourt_import(State(app): State<Arc<App>>, file: Bytes) -> Reply<Json<Value>> {
+    ecourt_import(app, file, true).await
+}
+
+async fn ecourt_import(app: Arc<App>, file: Bytes, commit: bool) -> Reply<Json<Value>> {
+    if file.len() > MAX_ECOURT_UPLOAD {
+        return Err(fail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "2MB 이하의 엑셀 파일을 선택하세요.",
+        ));
+    }
+    let rows = blocking(move || Ok(read_ecourt_workbook(&file)))
+        .await?
+        .map_err(|error| invalid(&error.to_string()))?;
+    let store = app.store.clone();
+    let courts =
+        blocking(move || Ok(store.meta::<Vec<String>>("courts")?.unwrap_or_default())).await?;
+    if courts.is_empty() {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "공식 법원 목록을 불러오는 중입니다. 잠시 후 다시 시도하세요.",
+        ));
+    }
+    let report = blocking(move || app.store.ecourt_import(rows, &courts, commit)).await?;
+    Ok(Json(json!(report)))
 }
 
 async fn edit_case(
