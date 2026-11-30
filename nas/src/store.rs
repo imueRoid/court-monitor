@@ -44,6 +44,13 @@ pub struct CaseInput {
     pub representative: Option<String>,
 }
 
+pub enum EditCase {
+    Updated,
+    Unchanged,
+    Duplicate,
+    Missing,
+}
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaseScope {
@@ -92,6 +99,7 @@ pub struct Event {
     pub hearing: String,
     pub payload: String,
     pub hash: String,
+    held: bool,
     lease: String,
     failures: u32,
 }
@@ -104,6 +112,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
         hearing: row.get("hearing")?,
         payload: row.get("payload")?,
         hash: row.get("payload_hash")?,
+        held: row.get("held")?,
         lease: row.get("lease_token")?,
         failures: row.get("failures")?,
     })
@@ -172,6 +181,10 @@ impl Store {
             let has_source = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='reminder_source')", [], |r| r.get::<_, bool>(0))?;
             if !has_source {
                 db.execute("ALTER TABLE events ADD COLUMN reminder_source TEXT NOT NULL DEFAULT ''", [])?;
+            }
+            let has_held = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='held')", [], |r| r.get::<_, bool>(0))?;
+            if !has_held {
+                db.execute("ALTER TABLE events ADD COLUMN held INTEGER NOT NULL DEFAULT 0", [])?;
             }
             case_activity::restore_case_links(db)?;
             repair_masked_appeal_parties(db, now())?;
@@ -244,6 +257,73 @@ impl Store {
                 deleted += db.execute("DELETE FROM cases WHERE id=?1", [id])?;
             }
             Ok(deleted)
+        })
+    }
+
+    pub fn edit_case(&self, id: &str, input: &CaseInput) -> Result<EditCase> {
+        self.write(|db| {
+            let original = db.query_row(
+                "SELECT court,case_number,party,representative FROM cases WHERE id=?1",
+                [id],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)),
+            ).optional()?;
+            let Some((court, number, party, representative)) = original else { return Ok(EditCase::Missing); };
+            let new_representative = input.representative.as_deref().unwrap_or(&representative);
+            let docket_changed = court != input.court || number != input.case_number;
+            let lookup_changed = docket_changed || party != input.party;
+            if !lookup_changed && representative == new_representative { return Ok(EditCase::Unchanged); }
+            if lookup_changed && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cases WHERE court=?1 AND case_number=?2 AND party=?3 AND id!=?4)",
+                params![input.court,input.case_number,input.party,id], |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(EditCase::Duplicate);
+            }
+            let at = now();
+            if lookup_changed {
+                db.execute(
+                    "INSERT INTO case_edit_history(case_id,edited_at,court,case_number,party,representative,snapshot)
+                     SELECT id,?1,court,case_number,party,representative,snapshot FROM cases WHERE id=?2",
+                    params![at,id],
+                )?;
+                db.execute("UPDATE case_changes SET source_key=NULL WHERE case_id=?1 AND source_key IS NOT NULL", [id])?;
+                db.execute(
+                    "UPDATE events SET held=1,lease_until=0,lease_token='',
+                       signature=CASE WHEN ?1 OR signature LIKE 'reminder|%' THEN 'previous|' || id ELSE signature END
+                     WHERE case_id=?2 AND signature NOT LIKE 'previous|%'",
+                    params![docket_changed,id],
+                )?;
+                if docket_changed {
+                    let previous_origin = format!("{court} {number}");
+                    db.execute(
+                        "UPDATE cases SET higher_case_origin='' WHERE higher_case_origin=?1 AND id IN
+                         (SELECT child_id FROM case_links WHERE parent_id=?2)",
+                        params![previous_origin,id],
+                    )?;
+                    db.execute("DELETE FROM case_links WHERE parent_id=?1 OR child_id=?1", [id])?;
+                }
+                db.execute(
+                    "UPDATE cases SET court=?1,case_number=?2,party=?3,representative=?4,
+                        state=CASE WHEN state='other_counsel' THEN state ELSE 'pending' END,
+                        snapshot='{}',last_checked=NULL,last_error='',failures=0,
+                        verdict_day='',verdict_count=0,verdict_count_day='',detail_refresh_at=0,
+                        higher_case_origin=CASE WHEN ?5 THEN '' ELSE higher_case_origin END,
+                        manual=1,next_check=?6,lease_until=0,lease_token='' WHERE id=?7",
+                    params![input.court,input.case_number,input.party,new_representative,docket_changed,at,id],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE events SET held=1,lease_until=0,lease_token=''
+                     WHERE case_id=?1 AND signature LIKE 'reminder|%'",
+                    [id],
+                )?;
+                db.execute(
+                    "UPDATE cases SET representative=?1,manual=1,next_check=?2,
+                      lease_until=0,lease_token='' WHERE id=?3",
+                    params![new_representative,at,id],
+                )?;
+            }
+            log(db,id,at,"info","사건 정보를 수정하고 다시 조회합니다.")?;
+            Ok(EditCase::Updated)
         })
     }
 
@@ -433,7 +513,8 @@ impl Store {
         let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error,
             EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending') AS bulk_pending
             FROM cases c LEFT JOIN (SELECT e.case_id, SUM(e.payload_hash!=e.synced_hash) AS pending, MAX(e.last_error) AS error
-                FROM events e JOIN cases owner ON owner.id=e.case_id WHERE owner.state!='other_counsel' GROUP BY e.case_id) e
+                FROM events e JOIN cases owner ON owner.id=e.case_id
+                WHERE owner.state!='other_counsel' AND NOT e.held GROUP BY e.case_id) e
             ON e.case_id=c.id {filter} ORDER BY upcoming_key(c.snapshot) ASC NULLS LAST,c.created DESC,c.id DESC LIMIT {size} OFFSET {}",size*(page-1));
         let mut statement = db.prepare(&query)?;
         let mut rows = statement.query(params_from_iter(terms.iter()))?;
@@ -476,7 +557,8 @@ impl Store {
                 "progress_interval":if observed.order(){Value::Null}else{observed.interval(moment)}}));
         }
         let pending: i64 = db.query_row(
-            "SELECT COUNT(*) FROM events e JOIN cases c ON c.id=e.case_id WHERE e.payload_hash!=e.synced_hash AND c.state!='other_counsel'",
+            "SELECT COUNT(*) FROM events e JOIN cases c ON c.id=e.case_id
+             WHERE NOT e.held AND e.payload_hash!=e.synced_hash AND c.state!='other_counsel'",
             [],
             |r| r.get(0),
         )?;
@@ -519,7 +601,7 @@ impl Store {
 
     pub fn events(&self, id: &str) -> Result<Vec<Value>> {
         let db = self.connection()?;
-        let mut stmt = db.prepare("SELECT id,signature,payload,synced_at,last_error FROM events WHERE case_id=?1 ORDER BY start_ts DESC")?;
+        let mut stmt = db.prepare("SELECT id,signature,payload,synced_at,last_error FROM events WHERE case_id=?1 AND NOT held ORDER BY start_ts DESC")?;
         let list = stmt.query_map([id], |r| Ok(json!({"id":r.get::<_,String>(0)?,"signature":r.get::<_,String>(1)?,"payload":r.get::<_,String>(2)?,
             "synced_at":r.get::<_,Option<f64>>(3)?,"last_error":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<_>>()?;
         Ok(list)
@@ -705,7 +787,7 @@ impl Store {
             };
             o.awaiting_judgment_service = matches!(deadline, JudgmentDeadline::WaitingForService)
                 && !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE case_id=?1 AND signature='reminder|file-appeal')",
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE case_id=?1 AND signature='reminder|file-appeal' AND NOT held)",
                     [&job.id], |row| row.get::<_,bool>(0),
                 )?;
             let due = if manual { Some(at) } else { plan.next };
@@ -724,7 +806,7 @@ impl Store {
             if let JudgmentDeadline::Scheduled(reminder) = deadline {
                 observe_reminder(db, job, reminder, at)?;
             }
-            let mut stmt = db.prepare("SELECT * FROM events WHERE case_id=?1")?;
+            let mut stmt = db.prepare("SELECT * FROM events WHERE case_id=?1 AND NOT held")?;
             let events = stmt.query_map([&job.id], event_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             for event in events {
                 let h: Hearing = serde_json::from_str(&event.hearing)?;
@@ -777,7 +859,7 @@ impl Store {
     pub fn claim_event(&self, at: f64) -> Result<Option<Event>> {
         self.write(|db| {
             let mut event = db.query_row("SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
-                WHERE c.state!='other_counsel' AND e.payload_hash!=e.synced_hash AND e.next_sync<=?1 AND e.lease_until<=?1
+                WHERE c.state!='other_counsel' AND NOT e.held AND e.payload_hash!=e.synced_hash AND e.next_sync<=?1 AND e.lease_until<=?1
                 ORDER BY e.next_sync LIMIT 1",[at],event_row).optional()?;
             if let Some(event) = &mut event {
                 event.lease = hex::encode(random::<16>()?);
@@ -817,7 +899,7 @@ pub fn calendar_target(db: &Connection, target: &str) -> Result<()> {
     let old: Option<String> = meta(db, "calendar_target")?;
     if old.as_deref().unwrap_or("") != target {
         db.execute(
-            "UPDATE events SET synced_hash='',next_sync=?1,last_error=''",
+            "UPDATE events SET synced_hash='',next_sync=?1,last_error='' WHERE NOT held",
             [now()],
         )?;
         set_meta(db, "calendar_target", target)?;
@@ -1048,8 +1130,9 @@ fn observe_event(
             .moment(moment.timezone())
             .is_some_and(|time| time > moment)
     {
-        let mut stmt =
-            db.prepare("SELECT * FROM events WHERE case_id=?1 AND start_ts>?2 ORDER BY start_ts")?;
+        let mut stmt = db.prepare(
+            "SELECT * FROM events WHERE case_id=?1 AND NOT held AND start_ts>?2 ORDER BY start_ts",
+        )?;
         for e in stmt.query_map(params![case.id, at], event_row)? {
             let event = e?;
             if !event.signature.starts_with("reminder|") && !actual.contains(&event.signature) {
@@ -1161,8 +1244,8 @@ fn write_event(
     let digest = hash(&text);
     let hearing = serde_json::to_string(hearing)?;
     if let Some(event) = existing {
-        if event.hash != digest || event.signature != signature {
-            db.execute("UPDATE events SET signature=?1,hearing=?2,start_ts=?3,payload=?4,payload_hash=?5,next_sync=?6,last_error='',failures=0 WHERE id=?7",
+        if event.hash != digest || event.signature != signature || event.held {
+            db.execute("UPDATE events SET signature=?1,hearing=?2,start_ts=?3,payload=?4,payload_hash=?5,next_sync=?6,last_error='',failures=0,held=0 WHERE id=?7",
                 params![signature,hearing,stamp(start),text,digest,at,event.id])?;
         }
     } else {
@@ -1210,6 +1293,114 @@ fn append_text(value: &Value, text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_case_details_rechecks_the_new_key_and_keeps_calendar_events_separate() -> Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at = now() + 1.0;
+        let input =
+            |court: &str, number: &str, party: &str, representative: Option<&str>| CaseInput {
+                court: court.into(),
+                case_number: number.into(),
+                party: party.into(),
+                representative: representative.map(str::to_owned),
+            };
+        let ids = store.import(&[
+            input("가상지법", "2025가단10", "김가상", Some("이변호")),
+            input("가상지법", "2025가단12", "중복당사자", None),
+        ])?;
+        let id = &ids[0];
+        store.active(&ids[1], false)?;
+        store.write(|db| {
+            db.execute(
+                "INSERT INTO case_links(parent_id,child_id) VALUES (?1,?2)",
+                params![ids[0], ids[1]],
+            )?;
+            Ok(())
+        })?;
+        let start = store.claim_case(at, &settings)?.unwrap();
+        let observation = Observation {
+            hearings: vec![Hearing {
+                day: local(at + 86400.0, settings.timezone)
+                    .date_naive()
+                    .to_string(),
+                clock: "10:00".into(),
+                kind: "변론".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.complete(&start, observation.clone(), at, &settings)?;
+        let original_event = store.claim_event(at)?.unwrap();
+        store.event_synced(&original_event, at)?;
+        assert!(matches!(
+            store.edit_case(id, &input("가상지법", "2025가단12", "중복당사자", None))?,
+            EditCase::Duplicate
+        ));
+        let current = input("가상지법", "2025가단10", "박가상", Some(""));
+        store.refresh(id)?;
+        let stale = store.claim_case(at, &settings)?.unwrap();
+        assert!(matches!(store.edit_case(id, &current)?, EditCase::Updated));
+        assert!(matches!(
+            store.edit_case(id, &current)?,
+            EditCase::Unchanged
+        ));
+        store.complete(&stale, observation.clone(), at, &settings)?;
+        assert!(store.events(id)?.is_empty());
+        assert!(store.claim_event(at)?.is_none());
+        let job = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(job.party, "박가상");
+        assert_eq!(job.lawyer_name, "");
+        store.complete(&job, observation.clone(), at, &settings)?;
+        let refreshed_event = store.claim_event(at)?.unwrap();
+        assert_eq!(refreshed_event.id, original_event.id);
+        assert!(refreshed_event.payload.contains("박가상"));
+        store.event_synced(&refreshed_event, at)?;
+        assert_eq!(
+            store.case_workspace(id, settings.timezone)?.unwrap()["chain"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(matches!(
+            store.edit_case(id, &input("다른법원", "2025나20", "박가상", None))?,
+            EditCase::Updated
+        ));
+        assert!(store.events(id)?.is_empty());
+        assert!(store.claim_event(at)?.is_none());
+        assert_eq!(
+            store.case_workspace(id, settings.timezone)?.unwrap()["chain"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let job = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(job.court, "다른법원");
+        assert_eq!(job.number, "2025나20");
+        store.complete(&job, observation, at, &settings)?;
+        let replacement = store.claim_event(at)?.unwrap();
+        assert_ne!(replacement.id, original_event.id);
+        let db = store.connection()?;
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM case_edit_history WHERE case_id=?1",
+                [id],
+                |r| r.get::<_, u32>(0)
+            )?,
+            2
+        );
+        assert!(db.query_row(
+            "SELECT held FROM events WHERE id=?1",
+            [original_event.id],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn bulk_refresh_reuses_the_worker_and_preserves_tracking_boundaries() -> Result<()> {

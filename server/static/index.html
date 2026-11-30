@@ -14,7 +14,7 @@
   <dialog id="changelog" aria-labelledby="changelog-title">
     <h2 id="changelog-title">변경 내역</h2>
     <ul>
-      <li>추적 사건 모두 확인으로 자동 추적 중인 사건을 순서대로 조회하고 결과를 확인할 수 있습니다.</li>
+      <li>사건번호 옆 편집 버튼에서 법원, 사건번호, 조회용 당사자명과 대리인 정보를 수정할 수 있습니다.</li>
     </ul>
     <div class="actions">
       <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
@@ -29,6 +29,21 @@
       <button class="secondary" value="cancel">돌아가기</button>
       <button class="secondary" value="one" autofocus>이 사건만</button>
       <button value="all">전체 사건에서 확인</button>
+    </form>
+  </dialog>
+  <dialog id="case-edit-dialog" aria-labelledby="case-edit-title">
+    <h2 id="case-edit-title">사건 정보 편집</h2>
+    <form id="case-edit-form" autocomplete="off">
+      <label class="court-field">법원<input name="court" id="edit-court" required minlength="2" maxlength="100" autofocus><div class="suggestions" id="edit-court-suggestions" hidden></div></label>
+      <label>사건번호<input name="case_number" required maxlength="30"></label>
+      <label>조회용 당사자명<input name="party" required minlength="2" maxlength="100"></label>
+      <label>대리인 실명<input name="representative" maxlength="100" aria-describedby="case-edit-hint"></label>
+      <p class="hint" id="case-edit-hint">대리인 실명을 비우면 설정의 기본 변호사 이름을 사용합니다.</p>
+      <p class="error" id="case-edit-error" role="alert" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary" id="case-edit-cancel">취소</button>
+        <button type="submit" id="case-edit-save">저장</button>
+      </div>
     </form>
   </dialog>
   <main>

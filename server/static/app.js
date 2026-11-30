@@ -12,6 +12,7 @@ let caseReload;
 let bulkRefresh;
 let startingBulkRefresh = false;
 let bulkRefreshError = "";
+let editingCaseId;
 
 function setCalendarConfigured(configured) {
   state.calendarConfigured = configured;
@@ -163,7 +164,16 @@ function renderCases(){
     link.setAttribute("aria-expanded",String(expanded));
     if(expanded)link.setAttribute("aria-controls","detail-card");
     link.addEventListener("click",()=>{state.selected=expanded?null:row.id;renderCases();if(!expanded)refreshDetail(row);});
-    caseCell.append(link,node("div",row.court,"muted"));
+    const caseNumberActions = node("div", undefined, "case-number-actions");
+    caseNumberActions.append(link);
+    if (state.config?.case_editing) {
+      const edit = node("button", "편집", "secondary case-edit-button");
+      edit.type = "button";
+      edit.setAttribute("aria-label", `${row.case_number} 사건 편집`);
+      edit.addEventListener("click", () => editCase(row));
+      caseNumberActions.append(edit);
+    }
+    caseCell.append(caseNumberActions,node("div",row.court,"muted"));
     caseCell.append(node("div",row.case_category||"사건 종류 미확인","muted"));
     const status=node("td");
     status.append(caseBadge(row));
@@ -386,6 +396,49 @@ $("case-search").addEventListener("compositionend",()=>{clearTimeout(searchTimer
 $("page-size").addEventListener("change",()=>{state.pageSize=Number($("page-size").value);state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));});
 for(const [id,step] of [["previous-page",-1],["next-page",1]])$(id).addEventListener("click",()=>{state.page=Math.max(1,Math.min(state.pages,state.page+step));state.selected=null;reload().catch(error=>notice(error.message,true));});
 $("case-form").addEventListener("submit",async event=>{event.preventDefault();$("add").disabled=true;try{await api("/cases",{court:$("court").value,case_number:$("case-number").value,party:$("party").value});$("case-number").value="";$("party").value="";await reload();}catch(error){notice(error.message,true);}finally{$("add").disabled=false;}});
+
+const caseEditDialog = $("case-edit-dialog");
+const caseEditForm = $("case-edit-form");
+const caseEditError = $("case-edit-error");
+function editCase(row) {
+  editingCaseId = row.id;
+  for (const key of ["court", "case_number", "party", "representative"]) {
+    caseEditForm.elements.namedItem(key).value = row[key] ?? "";
+  }
+  caseEditForm.elements.namedItem("representative").placeholder = state.config?.lawyer_name || "기본 변호사 이름 사용";
+  $("edit-court-suggestions").hidden = true;
+  caseEditError.hidden = true;
+  caseEditDialog.showModal();
+}
+$("case-edit-cancel").addEventListener("click", () => caseEditDialog.close());
+caseEditDialog.addEventListener("cancel", event => {
+  if ($("case-edit-save").disabled) event.preventDefault();
+});
+caseEditForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const id = editingCaseId;
+  const save = $("case-edit-save");
+  const cancel = $("case-edit-cancel");
+  const input = Object.fromEntries(new FormData(caseEditForm));
+  save.disabled = cancel.disabled = true;
+  caseEditError.hidden = true;
+  try {
+    const result = await api(`/cases/${id}/edit`, input, AbortSignal.timeout(30_000));
+    state.detailRequests.delete(id);
+    state.detailErrors.delete(id);
+    caseEditDialog.close();
+    await reload();
+    notice(result.changed ? "사건 정보를 저장했습니다. 수정한 정보로 법원 조회를 요청했습니다." : "변경된 사건 정보가 없습니다.");
+  } catch (error) {
+    if (caseEditDialog.open) {
+      caseEditError.textContent = error.message;
+      caseEditError.hidden = false;
+    } else notice(error.message, true);
+  } finally {
+    save.disabled = cancel.disabled = false;
+  }
+});
+
 function chooseRepresentativeScope(name) {
   const dialog = $("representative-scope");
   $("representative-scope-text").textContent = `${name} 변호사를 이 사건에서만 확인할까요, 전체 사건의 기본 이름으로 적용할까요?`;
@@ -441,8 +494,27 @@ $("default-lawyer-form").addEventListener("submit", async event => {
 });
 $("build-version").addEventListener("click", () => $("changelog").showModal());
 $("reload").addEventListener("click",()=>reload().catch(error=>notice(error.message,true)));
-$("court").addEventListener("input",()=>{const query=$("court").value.replace(/\s/g,"");const matches=state.courts.filter(c=>c.replace(/\s/g,"").includes(query));$("suggestions").replaceChildren();for(const court of matches.slice(0,100)){const option=node("button",court);option.type="button";option.addEventListener("click",()=>{$("court").value=court;$("suggestions").hidden=true;});$("suggestions").append(option);}$("suggestions").hidden=!matches.length;});
-document.addEventListener("click",event=>{if(!event.target.closest(".court-field"))$("suggestions").hidden=true;});
+function bindCourtSuggestions(input, suggestions) {
+  input.addEventListener("input", () => {
+    const query = input.value.replace(/\s/g, "");
+    const matches = state.courts.filter(court => court.replace(/\s/g, "").includes(query)).slice(0, 100);
+    suggestions.replaceChildren(...matches.map(court => {
+      const option = node("button", court);
+      option.type = "button";
+      option.addEventListener("click", () => {
+        input.value = court;
+        suggestions.hidden = true;
+      });
+      return option;
+    }));
+    suggestions.hidden = matches.length === 0;
+  });
+  document.addEventListener("click", event => {
+    if (!input.parentElement.contains(event.target)) suggestions.hidden = true;
+  });
+}
+bindCourtSuggestions($("court"), $("suggestions"));
+bindCourtSuggestions($("edit-court"), $("edit-court-suggestions"));
 $("import").addEventListener("click",()=>$("import-file").click());
 $("import-file").addEventListener("change",async()=>{try{const file=$("import-file").files[0];if(!file)return;const data=JSON.parse(await file.text());const records=Array.isArray(data.cases)?data.cases:[data];await api("/cases/import",{cases:records.map(r=>r.query||r)});await reload();}catch(error){notice(error.message,true);}finally{$("import-file").value="";}});
 $("export").addEventListener("click",async()=>{try{const data=await api("/export");const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));const link=node("a");link.href=url;link.download="court-cases.json";link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){notice(error.message,true);}});

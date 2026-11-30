@@ -175,6 +175,16 @@ class NativeNasTests(unittest.TestCase):
                 self.assertEqual(session.get(base + "/api/bootstrap", timeout=2).json()["lawyer_name"], "가상변호사")
                 self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["cases"][0]["lawyer_name"],
                     "가상대리인")
+                self.assertTrue(bootstrap["case_editing"])
+                edit_url = f"{base}/api/cases/{key}/edit"
+                edit = {"court":"새 법원", "case_number":" 2024구합22 ", "party":"박 가상", "representative":""}
+                self.assertEqual(session.post(edit_url, json=edit, timeout=2).status_code, 403)
+                self.assertEqual(session.post(edit_url, headers=headers, json={**edit, "case_number":"오류"}, timeout=2).status_code, 422)
+                self.assertEqual(session.post(edit_url, headers=headers, json=edit, timeout=2).json(), {"changed":True})
+                edited = session.get(base + "/api/cases", params={"case_id": key}, timeout=2).json()["cases"][0]
+                self.assertEqual((edited["court"], edited["case_number"], edited["party"], edited["representative"], edited["active"]),
+                                 ("새 법원", "2024구합22", "박가상", "", 0))
+                self.assertEqual(session.post(edit_url, headers=headers, json=edit, timeout=2).json(), {"changed":False})
                 connected = session.post(base + "/api/google/start", headers=headers,
                     json={"redirect_uri": redirect_uri}, timeout=3)
                 self.assertEqual(connected.status_code, 200)
