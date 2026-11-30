@@ -29,7 +29,12 @@ function showCalendarDay(day) {
     const time = node("time", hearing.clock || "시각 미정");
     time.dateTime = hearing.clock ? `${hearing.day}T${hearing.clock}+09:00` : hearing.day;
     heading.append(node("strong", hearing.kind), time);
-    item.append(heading, node("span", deadline ? "제출·상소 마감" : "법원 기일", "badge calendar-type"), caseWorkspaceLink(record));
+    const link = caseWorkspaceLink(record, record.number);
+    link.setAttribute("aria-label", workspaceCaseLabel(record) + " 사건 상세 열기");
+    const metadata = node("dl", undefined, "calendar-case-meta");
+    metadata.append(node("dt", "당사자명"), node("dd", record.party),
+      node("dt", "법원"), node("dd", record.court));
+    item.append(heading, node("span", deadline ? "제출·상소 마감" : "법원 기일", "badge calendar-type"), link, metadata);
     if (hearing.location) item.append(node("p", hearing.location, "hint"));
     return item;
   });
@@ -67,9 +72,14 @@ function renderWorkspaceCalendar() {
       cell.append(node("span", String(entries.length), "calendar-count"));
       const previews = node("span", undefined, "calendar-previews");
       previews.setAttribute("aria-hidden", "true");
-      for (const {hearing, deadline} of entries.slice(0, 2)) {
-        const text = [hearing.clock, hearing.kind].filter(Boolean).join(" ");
-        previews.append(node("span", text, deadline ? "calendar-preview deadline" : "calendar-preview"));
+      for (const {case:record, hearing, deadline} of entries.slice(0, 2)) {
+        const preview = node("span", undefined, deadline ? "calendar-preview deadline" : "calendar-preview");
+        const schedule = [hearing.clock, hearing.kind].filter(Boolean).join(" ");
+        preview.title = [schedule, record.party, record.court].join("\n");
+        preview.append(node("span", schedule, "calendar-preview-schedule"),
+          node("span", record.party, "calendar-preview-party"),
+          node("span", record.court, "calendar-preview-court"));
+        previews.append(preview);
       }
       cell.append(previews);
     }

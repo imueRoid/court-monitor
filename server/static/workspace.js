@@ -15,8 +15,8 @@ function workspaceCaseLabel(record) {
   return [record.court, record.number, record.party].filter(Boolean).join(" · ");
 }
 
-function caseWorkspaceLink(record) {
-  const link = node("button", workspaceCaseLabel(record), "workspace-case-link");
+function caseWorkspaceLink(record, label = workspaceCaseLabel(record)) {
+  const link = node("button", label, "workspace-case-link");
   link.type = "button";
   link.addEventListener("click", () => void openWorkspaceCase(record));
   return link;
