@@ -74,7 +74,10 @@ function selectCaseTab(tab, {load = true} = {}) {
 const selectDashboardTab = bindTabs([workspaceTab, dashboardTab, settingsTab], tab => {
   activeDashboardTab = tab;
   placeGoogleCard();
-  if (tab === workspaceTab) void reloadWorkspace();
+  if (tab === workspaceTab) {
+    void reloadWorkspace();
+    void loadWorkspaceCalendar();
+  }
 });
 const selectCaseViewTab = bindTabs([$("ongoing-tab"), finishedTab], selectCaseTab);
 const googleResult = new URLSearchParams(location.search).get("google");
@@ -517,6 +520,19 @@ $("default-lawyer-form").addEventListener("submit", async event => {
   }
 });
 $("build-version").addEventListener("click", () => $("changelog").showModal());
+
+function renderReleaseNotes(entries) {
+  if (!entries?.length) return;
+  const history = $("changelog-history");
+  history.replaceChildren();
+  for (const {version, changes} of entries) {
+    const release = node("section");
+    const notes = node("ul");
+    for (const change of changes) notes.append(node("li", change));
+    release.append(node("h3", `v${version}`), notes);
+    history.append(release);
+  }
+}
 $("reload").addEventListener("click",()=>reload().catch(error=>notice(error.message,true)));
 function bindCourtSuggestions(input, suggestions) {
   input.addEventListener("input", () => {
@@ -561,8 +577,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     const version = $("build-version");
     if (config.build?.version) {
       version.textContent = `v${config.build.version}`;
-      version.setAttribute("aria-label", `${version.textContent} 변경 내역`);
-      $("changelog-title").textContent = `${version.textContent} 변경 내역`;
+      version.setAttribute("aria-label", `${version.textContent} · 최근 변경 내역 보기`);
+      renderReleaseNotes(config.release_notes);
       version.hidden = false;
     }
     window.dispatchEvent(new CustomEvent("court-ready", {detail: config.google}));

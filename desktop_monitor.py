@@ -26,6 +26,7 @@ from court_picker import CourtPicker
 from desktop_runtime import (APP_NAME, VERSION, DesktopGoogleConnection, SingleInstance, Startup,
                              WindowsVault, data_directory, pc_settings, render_guide, save_preferences, validate_case)
 from desktop_updates import check_update, release_page
+from release_notes import recent_release_notes
 from server.domain import next_hearing
 from server.google_calendar import GoogleCalendar
 from server.store import Store
@@ -270,11 +271,33 @@ class MonitorApp(tk.Tk):
         threading.Thread(target=run, name="desktop-update", daemon=True).start()
 
     def _show_changelog(self):
-        messagebox.showinfo(
-            f"v{VERSION} 변경 내역",
-            "NAS 웹 버전의 설정에서 전자소송 엑셀을 가져올 수 있습니다. 반소 번호는 본소 상세에 표시됩니다.",
-            parent=self,
-        )
+        window = tk.Toplevel(self)
+        window.title("최근 버전 변경 내역")
+        window.transient(self)
+        window.minsize(400, 260)
+        content = ttk.Frame(window, padding=16)
+        content.pack(fill="both", expand=True)
+        history = ScrolledText(content, width=64, height=19, wrap="word", padx=10, pady=8)
+        history.tag_configure("version", font=("맑은 고딕", 11, "bold"), foreground="#245e49")
+        history.pack(fill="both", expand=True)
+        try:
+            entries = recent_release_notes(VERSION if getattr(sys, "frozen", False) else None)
+        except (OSError, ValueError):
+            entries = []
+        for index, entry in enumerate(entries):
+            if index:
+                history.insert("end", "\n")
+            history.insert("end", f"v{entry['version']}\n", "version")
+            for change in entry["changes"]:
+                history.insert("end", f"• {change}\n")
+        if not entries:
+            history.insert("end", "표시할 변경 내역이 없습니다.")
+        history.configure(state="disabled")
+        close = ttk.Button(content, text="닫기", command=window.destroy)
+        close.pack(anchor="e", pady=(12, 0))
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.grab_set()
+        history.focus_set()
 
     def _show_update_result(self, version, failed):
         self._checking_update = False
@@ -541,6 +564,7 @@ def self_test(report):
             raw = io.BytesIO()
             image.save(raw, "PNG")
             answer = CaptchaRecognizer().recognize(raw.getvalue())
+            assert len(recent_release_notes()) == 5
             outcome = {"ok":True, "version":VERSION, "sqlite":True, "windows_encryption":True, "ocr_digits":len(answer)}
     except Exception as exc:
         outcome = {"ok":False, "error":str(exc)}

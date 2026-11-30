@@ -4,7 +4,7 @@ use crate::domain::{
     UNKNOWN, UNKNOWN_APPEAL,
 };
 use anyhow::Result;
-use chrono::Duration;
+use chrono::{Duration, Months, NaiveDate};
 use chrono_tz::{Asia::Seoul, Tz};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -473,6 +473,103 @@ fn pending_events(db: &Connection, id: &str) -> Result<Vec<Value>> {
     Ok(result)
 }
 
+#[derive(Serialize)]
+struct CalendarEntry {
+    case: CaseRef,
+    hearing: Hearing,
+    deadline: bool,
+}
+
+fn calendar_month(db: &Connection, first: NaiveDate) -> Result<Value> {
+    let next = first.checked_add_months(Months::new(1)).unwrap();
+    let (start, end) = (first.to_string(), next.to_string());
+    let mut reminders = BTreeMap::<String, Vec<Hearing>>::new();
+    let mut statement = db.prepare(
+        "SELECT case_id,hearing FROM events
+         WHERE NOT held AND signature LIKE 'reminder|%' AND json_valid(hearing)
+           AND hearing ->> 'day' >= ?1 AND hearing ->> 'day' < ?2 ORDER BY start_ts,id",
+    )?;
+    let mut rows = statement.query([&start, &end])?;
+    while let Some(row) = rows.next()? {
+        let hearing = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        reminders.entry(row.get(0)?).or_default().push(hearing);
+    }
+
+    let mut statement = db.prepare(
+        "SELECT c.id,c.court,c.case_number,c.party,c.snapshot,c.state FROM cases c
+         WHERE c.state!='other_counsel' AND (
+           EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ELSE '{}' END, '$.hearings') h
+                  WHERE h.type='object' AND h.value ->> 'day' >= ?1 AND h.value ->> 'day' < ?2)
+           OR substr(replace(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ->> '$.summary.선고일자' END,'.','-'),1,7)=?3
+           OR EXISTS(SELECT 1 FROM events e WHERE e.case_id=c.id
+                     AND e.signature LIKE 'reminder|%' AND NOT e.held AND json_valid(e.hearing)
+                     AND e.hearing ->> 'day' >= ?1 AND e.hearing ->> 'day' < ?2)
+         ) ORDER BY c.created,c.id",
+    )?;
+    let mut rows = statement.query(params![start, end, &start[..7]])?;
+    let in_month = |date: &str| date >= start.as_str() && date < end.as_str();
+    let mut entries = Vec::new();
+    let mut seen_hearings = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let (case, mut observed) = case_ref(row)?;
+        let verdict_day = day(observed.text("선고일자"));
+        if observed.order()
+            && in_month(&verdict_day)
+            && !observed
+                .hearings
+                .iter()
+                .any(|hearing| hearing.kind == "선고" && hearing.day == verdict_day)
+        {
+            observed.hearings.push(Hearing {
+                day: verdict_day,
+                kind: "선고".into(),
+                ..Default::default()
+            });
+        }
+        for hearing in observed
+            .hearings
+            .into_iter()
+            .filter(|hearing| in_month(&hearing.day))
+        {
+            if seen_hearings.insert((case.court.clone(), case.number.clone(), hearing.signature()))
+            {
+                entries.push(CalendarEntry {
+                    case: case.clone(),
+                    hearing,
+                    deadline: false,
+                });
+            }
+        }
+        for hearing in reminders
+            .remove(&case.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|hearing| in_month(&hearing.day))
+        {
+            entries.push(CalendarEntry {
+                case: case.clone(),
+                hearing,
+                deadline: true,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        (
+            &a.hearing.day,
+            a.hearing.clock.is_empty(),
+            &a.hearing.clock,
+            &a.case.number,
+        )
+            .cmp(&(
+                &b.hearing.day,
+                b.hearing.clock.is_empty(),
+                &b.hearing.clock,
+                &b.case.number,
+            ))
+    });
+    Ok(json!({"items":entries}))
+}
+
 fn case_chain(db: &Connection, id: &str, zone: Tz) -> Result<Value> {
     let mut stmt = db.prepare(
         "WITH RECURSIVE chain(id) AS (
@@ -522,6 +619,12 @@ impl Store {
 
     pub fn case_changes(&self, filter: ChangeFilter, before: Option<i64>) -> Result<Value> {
         changes(&self.connection()?, filter, before)
+    }
+
+    pub fn workspace_calendar(&self, first: NaiveDate) -> Result<Value> {
+        let mut conn = self.connection()?;
+        let db = conn.transaction()?;
+        calendar_month(&db, first)
     }
 
     pub fn case_workspace(&self, id: &str, zone: Tz) -> Result<Option<Value>> {
@@ -785,6 +888,85 @@ mod tests {
         assert_eq!(results["cases"][0]["id"], ids[3]);
         assert_eq!(results["total"], 1);
         assert_eq!(NaiveDate::parse_from_str(&day, "%Y-%m-%d")?, tomorrow);
+        Ok(())
+    }
+
+    #[test]
+    fn monthly_calendar_uses_confirmed_case_hearings_and_local_deadlines() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("cases.sqlite3"))?;
+        let ids = store.import(&[
+            record("가상지방법원", "2026가단1"),
+            record("가상지방법원", "2026가단2"),
+            record("가상지방법원", "2026가단3"),
+        ])?;
+        let day = "2026-12-01";
+        let first = NaiveDate::parse_from_str(day, "%Y-%m-%d")?;
+        store.write(|db| {
+            let snapshot = json!({
+                "hearings":[hearing("2026-11-30", "13:00", "변론"), hearing(day, "09:30", "변론"),
+                    hearing("2026-12-07","09:30","선고"), hearing("2027-01-01", "10:00", "변론")],
+                "cancelled_hearings":[Cancelled { day: "2026-12-07".into(), kind: "선고".into() }]
+            });
+            db.execute(
+                "UPDATE cases SET snapshot=?1 WHERE id=?2",
+                params![snapshot.to_string(), ids[0]],
+            )?;
+            db.execute(
+                "UPDATE cases SET snapshot=?1,state='other_counsel' WHERE id=?2",
+                params![
+                    json!({"hearings":[hearing(day,"12:00","변론")]}).to_string(),
+                    ids[1]
+                ],
+            )?;
+            db.execute(
+                "UPDATE cases SET snapshot=?1,state='done' WHERE id=?2",
+                params![
+                    json!({"summary":{"판결 주문":"원고일부승","선고일자":"2026.12.03"}})
+                        .to_string(),
+                    ids[2]
+                ],
+            )?;
+            let job = CaseJob {
+                id: ids[0].clone(),
+                court: "가상지방법원".into(),
+                number: "2026가단1".into(),
+                party: "가상의뢰인".into(),
+                tracked_party: "가상의뢰인".into(),
+                lawyer_name: String::new(),
+                lease: String::new(),
+            };
+            for (signature, title) in [("correction", "보정명령 제출"), ("held", "별도 마감")]
+            {
+                super::super::observe_reminder(
+                    db,
+                    &job,
+                    Reminder {
+                        signature: format!("reminder|{signature}"),
+                        kind: title,
+                        date: first,
+                        basis: String::new(),
+                        source: String::new(),
+                    },
+                    now(),
+                )?;
+            }
+            db.execute(
+                "UPDATE events SET held=1 WHERE signature='reminder|held'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let calendar = store.workspace_calendar(first)?;
+        let items = calendar["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["hearing"]["clock"], "08:00");
+        assert_eq!(items[0]["deadline"], true);
+        assert_eq!(items[1]["hearing"]["kind"], "변론");
+        assert_eq!(items[2]["hearing"]["kind"], "선고");
+        assert_eq!(items[2]["case"]["finished"], true);
+        let next = store.workspace_calendar(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())?;
+        assert_eq!(next["items"].as_array().unwrap().len(), 1);
         Ok(())
     }
 }

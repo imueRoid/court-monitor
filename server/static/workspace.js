@@ -157,7 +157,10 @@ bindTabs([$("changes-tab"), $("conflicts-tab"), $("issues-tab")], tab => {
   workspaceState.panel = tab.id.split("-")[0];
   void reloadWorkspace();
 });
-$("reload-workspace").addEventListener("click", () => void reloadWorkspace());
+$("reload-workspace").addEventListener("click", () => {
+  void reloadWorkspace();
+  void loadWorkspaceCalendar();
+});
 $("change-filter").addEventListener("change", () => void reloadWorkspace());
 $("changes-more").addEventListener("click", () => void reloadWorkspace({older:true}));
 for (const type of ["conflicts", "issues"]) {

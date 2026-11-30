@@ -37,6 +37,8 @@ python -m unittest discover -s tests -p 'test_ocr.py' -v
 
 [배포 워크플로](../.github/workflows/docker-publish.yml)는 앱을 검증한 다음 [`scripts/package_update.py`](../scripts/package_update.py)로 NAS 앱 ZIP과 매니페스트를 만듭니다. 호환 앱 업데이트에는 Rust 실행 파일과 웹 정적 파일이 들어가며, 사용 중인 NAS는 [GitHub Releases](https://github.com/imueRoid/court-monitor/releases/latest)에서 매니페스트와 패키지를 받습니다.
 
+새 버전의 사용자용 변경 사항은 [`nas/src/release-notes.json`](../nas/src/release-notes.json)의 맨 위에 배포 버전 번호와 함께 적습니다. NAS와 Windows는 설치 버전까지의 최근 5개 내역을 표시합니다. GitHub 릴리스에도 같은 내용이 들어갑니다.
+
 Docker 실행 환경이 바뀌면 `imueroid/court-monitor`에 단일 `linux/amd64` 이미지를 Docker V2 매니페스트로 게시합니다. 태그는 `latest`, `1`, `1.0`, `1.0.<빌드번호>`, `sha-<커밋SHA>`입니다. 이미지 게시 자격 증명은 GitHub Actions의 `DOCKERHUB_TOKEN` secret으로 관리하고 [레지스트리 검증 스크립트](../tests/verify_published_image.py)로 게시 결과를 확인합니다.
 
 SQLite 스키마를 바꿀 때는 이전 앱으로 복귀해도 데이터가 읽히도록 호환성을 유지합니다. 개발 검증에는 가상 사건과 테스트 계정을 사용하며, 실제 사건 응답, DB, Google 인증정보와 암호는 개인 데이터 볼륨이나 비공개 환경에서 관리합니다.

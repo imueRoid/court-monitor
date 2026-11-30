@@ -5,6 +5,7 @@
   <title>사건 일정 관리</title><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/auth.css">
   <script src="/static/app.js" defer></script>
   <script src="/static/workspace.js" defer></script>
+  <script src="/static/workspace-calendar.js" defer></script>
   <script src="/static/ecourt-import.js" defer></script>
   <script src="/static/update.js" defer></script>
   <script src="/static/google.js" defer></script>
@@ -13,12 +14,12 @@
   <header><div><span class="eyebrow">COURT MONITOR</span><h1>사건 일정 관리 <button type="button" id="build-version" class="title-version" aria-haspopup="dialog" aria-controls="changelog" hidden></button></h1><p>기일을 확인하고, 전용 캘린더에 최신 결과를 반영합니다.</p></div>
     <div class="header-actions"><a href="https://calendar.google.com/" target="_blank" rel="noreferrer">Google Calendar 열기 ↗</a><button id="logout" class="secondary">로그아웃</button></div></header>
   <dialog id="changelog" aria-labelledby="changelog-title">
-    <h2 id="changelog-title">변경 내역</h2>
-    <ul>
-      <li>설정에서 전자소송의 진행 중 사건 엑셀을 미리 보고 새 사건을 일괄 등록할 수 있습니다. 반소 번호는 본소 상세에 표시됩니다.</li>
-    </ul>
+    <h2 id="changelog-title">최근 버전 변경 내역</h2>
+    <div id="changelog-history" role="region" aria-labelledby="changelog-title" tabindex="0">
+      <p class="hint">표시할 변경 내역이 없습니다.</p>
+    </div>
     <div class="actions">
-      <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">이전 버전 변경 내역 ↗</a>
+      <a href="https://github.com/imueRoid/court-monitor/releases" target="_blank" rel="noreferrer">GitHub 릴리스 ↗</a>
       <form method="dialog"><button type="submit" class="secondary" autofocus>닫기</button></form>
     </div>
   </dialog>
@@ -156,6 +157,23 @@
           <p id="issues-calendar-status" class="hint"></p>
           <ul id="issue-list" class="workspace-list"></ul>
           <nav id="issue-pagination" class="pagination" aria-label="오류·반영 대기 페이지" hidden><button type="button" id="issues-prev" class="secondary">이전</button><span id="issues-page"></span><button type="button" id="issues-next" class="secondary">다음</button></nav>
+        </section>
+      </section>
+      <section id="workspace-calendar" class="card" aria-labelledby="calendar-heading" hidden>
+        <div class="section-heading calendar-heading">
+          <h2 id="calendar-heading">사건 일정 달력</h2>
+          <button type="button" class="secondary" id="calendar-today">오늘</button>
+        </div>
+        <div class="calendar-navigation" role="group" aria-label="달력의 월 선택">
+          <button type="button" class="secondary" id="calendar-prev" aria-label="이전 달">‹</button>
+          <h3 id="calendar-month" aria-live="polite"></h3>
+          <button type="button" class="secondary" id="calendar-next" aria-label="다음 달">›</button>
+        </div>
+        <div id="calendar-days" class="calendar-days" role="group" aria-labelledby="calendar-month"></div>
+        <p id="calendar-status" class="hint" role="status"></p>
+        <section aria-labelledby="calendar-day-heading">
+          <h3 id="calendar-day-heading" aria-live="polite"></h3>
+          <ul id="calendar-agenda" class="workspace-list"></ul>
         </section>
       </section>
     </section>

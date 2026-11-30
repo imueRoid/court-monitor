@@ -69,9 +69,12 @@ class DesktopUiTests(unittest.TestCase):
         self.startup.set.assert_called_with(True)
         self.assertEqual(self.app.store.get_meta("desktop_preferences"), {"auto_start":True, "background":False})
 
-    def test_version_appears_beside_the_program_name_in_smaller_type(self):
+    def test_version_button_opens_five_recent_release_notes(self):
+        from tkinter import Toplevel
         from tkinter.font import Font
+        from tkinter.scrolledtext import ScrolledText
         from desktop_runtime import VERSION
+        from release_notes import recent_release_notes
 
         heading = self.app.winfo_children()[0].winfo_children()[0]
         title, version = heading.winfo_children()
@@ -79,9 +82,21 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(version.cget("text"), f"v{VERSION}")
         self.assertLess(Font(root=self.app, font=version.cget("font")).cget("size"),
                         Font(root=self.app, font=title.cget("font")).cget("size"))
-        with patch("desktop_monitor.messagebox.showinfo") as show:
-            version.invoke()
-        self.assertIn(f"v{VERSION}", show.call_args.args[0])
+        self.app.deiconify()
+        self.app.update_idletasks()
+        version.invoke()
+        dialog = next(window for window in self.app.winfo_children() if isinstance(window, Toplevel))
+        try:
+            self.assertEqual(dialog.title(), "최근 버전 변경 내역")
+            content = dialog.winfo_children()[0]
+            history = next(widget for child in content.winfo_children()
+                           for widget in child.winfo_children() if isinstance(widget, ScrolledText))
+            versions = [line for line in history.get("1.0", "end").splitlines() if line.startswith("v")]
+            self.assertEqual(len(versions), 5)
+            self.assertEqual(versions, [f"v{note['version']}" for note in recent_release_notes()])
+            self.assertEqual(history.cget("state"), "disabled")
+        finally:
+            dialog.destroy()
 
     def test_close_hides_only_when_background_enabled_and_tray_available(self):
         self.app.tray = Mock()

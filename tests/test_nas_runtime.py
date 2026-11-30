@@ -158,6 +158,12 @@ class NativeNasTests(unittest.TestCase):
                 self.assertEqual(bulk.json()["total"], 0)
                 self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["bulk_refresh"], bulk.json())
                 self.assertTrue(bootstrap["case_workspace"])
+                self.assertTrue(bootstrap["workspace_calendar"])
+                self.assertEqual(bootstrap["release_notes"], [])
+                schedule_url = base + "/api/workspace/calendar"
+                self.assertEqual(requests.get(schedule_url, params={"month": "2026-12"}, timeout=2).status_code, 401)
+                self.assertEqual(session.get(schedule_url, params={"month": "2026-13"}, timeout=2).status_code, 422)
+                self.assertEqual(session.get(schedule_url, params={"month": "2026-12"}, timeout=2).json()["items"], [])
                 self.assertEqual(session.get(base + "/api/workspace", timeout=2).json()["gap_minutes"], 60)
                 gap_url = base + "/api/settings/hearing-gap"
                 self.assertEqual(session.post(gap_url, json={"minutes": 75}, timeout=2).status_code, 403)

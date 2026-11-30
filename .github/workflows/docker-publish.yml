@@ -227,6 +227,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           name: nas-app-release
@@ -242,7 +243,8 @@ jobs:
           test "$version" = "$APP_VERSION"
           jq -n --arg version "$version" --arg installer CourtMonitorPC-Setup.exe \
             '{version:$version,installer:$installer}' > court-monitor-windows-update.json
+          python -m release_notes "$version" > release-notes.md
           gh release create "app-v$version" court-monitor-update.json court-monitor-app-linux-amd64.zip \
             court-monitor-windows-update.json CourtMonitorPC-Setup.exe \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Court Monitor $version · NAS 및 Windows" --generate-notes
+            --title "Court Monitor $version · NAS 및 Windows" --notes-file release-notes.md --generate-notes
