@@ -120,14 +120,20 @@
 .calendar-day:focus-visible{outline:2px solid #17664e;outline-offset:1px;z-index:1}
 .calendar-count{position:absolute;right:4px;top:4px;min-width:1.15em;padding:0 2px;border-radius:8px;background:#dceee5;color:#185d48;text-align:center;font-size:10px}
 .calendar-previews{width:100%;display:grid;gap:2px}
-.calendar-preview{border-radius:4px;background:#edf3f9;color:#234c6a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 3px;font-size:11px}
+.calendar-preview{display:grid;min-width:0;border-radius:4px;background:#edf3f9;color:#234c6a;padding:2px 4px;font-size:11px;line-height:1.35}
+.calendar-preview span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.calendar-preview-party{font-weight:700}
+.calendar-preview-court{font-weight:500}
 .calendar-preview.deadline,.calendar-type{background:#fff0db;color:#714a16}
 .calendar-type{margin-right:8px}
+.calendar-case-meta{grid-template-columns:max-content minmax(0,1fr);gap:3px 10px;margin-top:6px}
+.calendar-case-meta dt,.calendar-case-meta dd{border:0;padding:0;line-height:1.45}
 #calendar-status:empty{margin:0}
 #calendar-day-heading{margin:16px 0 8px}
 @media(max-width:540px){
   .calendar-days{gap:3px}
-  .calendar-day{min-height:44px;padding:3px;gap:0}
-  .calendar-count{position:static;font-size:10px}
-  .calendar-previews{display:none}
+  .calendar-day{min-height:44px;padding:3px;gap:3px}
+  .calendar-count{right:2px;top:3px;font-size:9px}
+  .calendar-preview{font-size:10px;padding:2px}
+  .calendar-preview-schedule,.calendar-preview+.calendar-preview{display:none}
 }
