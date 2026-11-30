@@ -14,7 +14,13 @@ CREATE TABLE IF NOT EXISTS events (
     synced_hash TEXT NOT NULL DEFAULT '', synced_at REAL, next_sync REAL NOT NULL,
     last_error TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
     lease_until REAL NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', reminder_source TEXT NOT NULL DEFAULT '',
+    held INTEGER NOT NULL DEFAULT 0,
     UNIQUE(case_id, signature));
+CREATE TABLE IF NOT EXISTS case_edit_history (
+    case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    edited_at REAL NOT NULL, court TEXT NOT NULL, case_number TEXT NOT NULL,
+    party TEXT NOT NULL, representative TEXT NOT NULL, snapshot TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS case_edit_history_date ON case_edit_history(case_id, edited_at);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, at REAL NOT NULL,
     level TEXT NOT NULL, message TEXT NOT NULL);

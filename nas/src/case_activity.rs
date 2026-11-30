@@ -280,7 +280,8 @@ fn changes(db: &Connection, filter: ChangeFilter, before: Option<i64>) -> Result
     let mut stmt = db.prepare(
         "SELECT c.id,c.court,c.case_number,c.party,c.snapshot,c.state,x.id AS change_id,
           x.detected_at,x.kind,x.before_text,x.after_text
-         FROM case_changes x JOIN cases c ON c.id=x.case_id WHERE x.id<?1 AND
+         FROM case_changes x JOIN cases c ON c.id=x.case_id WHERE x.id<?1
+         AND x.detected_at>=COALESCE((SELECT MAX(edited_at) FROM case_edit_history WHERE case_id=c.id),0) AND
          (?2 IS NULL OR (?2='hearing' AND x.kind LIKE 'hearing_%') OR x.kind=?2
           OR (?2='result' AND x.kind IN ('order','appeal','appeal_case','finality')))
          ORDER BY x.id DESC LIMIT ?3",
@@ -398,14 +399,14 @@ fn issues(db: &Connection, page: usize) -> Result<Value> {
           e.pending,e.calendar_error,e.synced_at,
           (SELECT json_group_array(json(p.hearing)) FROM (
               SELECT hearing FROM events pending WHERE pending.case_id=c.id
-               AND payload_hash!=synced_hash AND json_valid(hearing)
+               AND NOT held AND payload_hash!=synced_hash AND json_valid(hearing)
               ORDER BY start_ts,id LIMIT 3
           ) p) AS upcoming_sync
          FROM cases c LEFT JOIN (
            SELECT case_id,SUM(payload_hash!=synced_hash) AS pending,
             MAX(CASE WHEN payload_hash!=synced_hash THEN NULLIF(last_error,'') END) AS calendar_error,
             MAX(synced_at) AS synced_at
-           FROM events GROUP BY case_id
+           FROM events WHERE NOT held GROUP BY case_id
          ) e ON e.case_id=c.id WHERE c.state!='other_counsel' AND
          (c.last_error!='' OR COALESCE(e.pending,0)>0 OR
           json_array_length(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ELSE '{}' END,'$.warnings')>0)
@@ -444,7 +445,7 @@ fn deadline_basis(description: &str) -> String {
 fn case_deadlines(db: &Connection, id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT hearing,payload,payload_hash!=synced_hash,synced_at,last_error,reminder_source
-        FROM events WHERE case_id=?1 AND signature LIKE 'reminder|%' ORDER BY start_ts,id",
+        FROM events WHERE case_id=?1 AND NOT held AND signature LIKE 'reminder|%' ORDER BY start_ts,id",
     )?;
     let mut rows = stmt.query([id])?;
     let mut result = Vec::new();
@@ -462,7 +463,7 @@ fn case_deadlines(db: &Connection, id: &str) -> Result<Vec<Value>> {
 
 fn pending_events(db: &Connection, id: &str) -> Result<Vec<Value>> {
     let mut stmt = db.prepare("SELECT e.hearing,e.last_error FROM events e JOIN cases c ON c.id=e.case_id
-        WHERE e.case_id=?1 AND c.state!='other_counsel' AND e.payload_hash!=e.synced_hash ORDER BY e.start_ts,e.id")?;
+        WHERE e.case_id=?1 AND c.state!='other_counsel' AND NOT e.held AND e.payload_hash!=e.synced_hash ORDER BY e.start_ts,e.id")?;
     let mut rows = stmt.query([id])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {

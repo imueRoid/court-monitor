@@ -3,7 +3,7 @@ use crate::{
     court,
     diagnostics::{console, error_kind},
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
-    store::{CaseInput, CaseScope, CaseSelector, ChangeFilter, Store},
+    store::{CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase, Store},
     web::{error, same_origin, App},
 };
 use anyhow::Result;
@@ -140,6 +140,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
         .route("/api/cases/refresh-all", post(bulk_refresh))
+        .route("/api/cases/{id}/edit", post(edit_case))
         .route("/api/cases/{id}/refresh", post(refresh))
         .route("/api/cases/{id}/detail-refresh", post(detail_refresh))
         .route("/api/cases/{id}/representative", post(case_representative))
@@ -354,7 +355,7 @@ async fn bootstrap(
         Ok(Json(json!({"csrf_token":app.auth.csrf(&session.0),"timezone":s.timezone.name(),"session_days":s.session_days,
             "build":app.build,"diagnostics_available":true,"google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
-            "case_workspace":true,
+            "case_workspace":true,"case_editing":true,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -491,6 +492,26 @@ async fn add(State(app): State<Arc<App>>, Json(case): Json<CaseInput>) -> Reply<
     let case = validated(case)?;
     let ids = blocking(move || app.store.import(&[case])).await?;
     Ok(Json(json!({"id":ids[0]})))
+}
+
+async fn edit_case(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(case): Json<CaseInput>,
+) -> Reply<Json<Value>> {
+    if !valid_case_id(&id) {
+        return Err(missing());
+    }
+    let case = validated(case)?;
+    match blocking(move || app.store.edit_case(&id, &case)).await? {
+        EditCase::Updated => Ok(Json(json!({"changed":true}))),
+        EditCase::Unchanged => Ok(Json(json!({"changed":false}))),
+        EditCase::Duplicate => Err(fail(
+            StatusCode::CONFLICT,
+            "같은 법원·사건번호·당사자명으로 등록된 사건이 있습니다.",
+        )),
+        EditCase::Missing => Err(missing()),
+    }
 }
 
 #[derive(Deserialize)]
