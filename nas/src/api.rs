@@ -386,7 +386,7 @@ struct ReleaseNote {
 
 fn recent_release_notes(installed: Option<&str>) -> Vec<&'static ReleaseNote> {
     static HISTORY: LazyLock<Vec<ReleaseNote>> = LazyLock::new(|| {
-        serde_json::from_str(include_str!("../release-notes.json")).unwrap_or_default()
+        serde_json::from_str(include_str!("release-notes.json")).unwrap_or_default()
     });
     let installed = installed.and_then(releases::version);
     HISTORY

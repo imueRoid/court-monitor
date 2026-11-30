@@ -30,7 +30,7 @@ if __name__ == "__main__":
             "--collect-data", "tzdata", "--hidden-import", "pystray._win32",
             "--add-data", f"{model};ddddocr", "--add-data", f"{root / 'WINDOWS-PC.md'};.",
             "--add-data", f"{version_file};.",
-            "--add-data", f"{root / NOTES_FILE};{NOTES_FILE.parent}",
+            "--add-data", f"{root / NOTES_FILE};{NOTES_FILE.parent.as_posix()}",
             "--exclude-module", "fastapi", "--exclude-module", "uvicorn", "--exclude-module", "starlette",
             "--exclude-module", "playwright", "--exclude-module", "pytest",
             str(root / "desktop_monitor.py"),

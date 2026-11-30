@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 
-NOTES_FILE = Path("nas/release-notes.json")
+NOTES_FILE = Path("nas/src/release-notes.json")
 HISTORY_LIMIT = 5
 
 
