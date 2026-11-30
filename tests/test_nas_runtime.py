@@ -145,6 +145,11 @@ class NativeNasTests(unittest.TestCase):
                     "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
                     "token_uri": "https://oauth2.googleapis.com/token"})
                 headers = {"X-CSRF-Token": bootstrap["csrf_token"], "Origin": base}
+                self.assertTrue(bootstrap["ecourt_import"])
+                ecourt_url = base + "/api/settings/ecourt-import"
+                self.assertEqual(requests.post(ecourt_url + "/preview", data=b"invalid", timeout=2).status_code, 401)
+                self.assertEqual(session.post(ecourt_url, data=b"invalid", timeout=2).status_code, 403)
+                self.assertEqual(session.post(ecourt_url, headers=headers, data=b"invalid", timeout=2).status_code, 422)
                 refresh_all_url = base + "/api/cases/refresh-all"
                 self.assertEqual(requests.post(refresh_all_url, json={}, timeout=2).status_code, 401)
                 self.assertEqual(session.post(refresh_all_url, json={}, timeout=2).status_code, 403)

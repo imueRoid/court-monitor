@@ -100,7 +100,28 @@ function caseBadge(row) {
   return node("span", labels[label], waiting ? "badge wait" : "badge");
 }
 function notice(text,warn=false){$("notice").textContent=text;$("notice").classList.toggle("warn",warn);}
-async function api(path,body,signal){const options={credentials:"same-origin",headers:{},signal};if(body!==undefined){options.method="POST";options.headers={"Content-Type":"application/json","X-CSRF-Token":state.csrf};options.body=JSON.stringify(body);}const response=await fetch("/api"+path,options);const data=await response.json();if(response.status===401)location.assign("/login");if(!response.ok){let error=data.detail;if(Array.isArray(error))error=error.map(x=>x.msg).join(" / ");throw Object.assign(new Error(typeof error==="string"?error:"서버 요청을 처리하지 못했습니다."),{status:response.status});}return data;}
+async function api(path, body, signal) {
+  const options = {credentials:"same-origin", headers:{}, signal};
+  if (body !== undefined) {
+    const fileUpload = body instanceof Blob;
+    options.method = "POST";
+    options.headers = {"Content-Type":fileUpload ? "application/octet-stream" : "application/json", "X-CSRF-Token":state.csrf};
+    options.body = fileUpload ? body : JSON.stringify(body);
+  }
+  const response = await fetch("/api" + path, options);
+  if (response.status === 401) location.assign("/login");
+  const data = await response.json().catch(error => {
+    if (response.ok) throw error;
+    return {};
+  });
+  if (!response.ok) {
+    let error = data.detail;
+    if (Array.isArray(error)) error = error.map(item => item.msg).join(" / ");
+    if (response.status === 413 && typeof error !== "string") error = "업로드할 파일이 너무 큽니다.";
+    throw Object.assign(new Error(typeof error === "string" ? error : "서버 요청을 처리하지 못했습니다."), {status:response.status});
+  }
+  return data;
+}
 async function reloadDiagnostics() {
   const button = $("reload-diagnostics");
   if (button.disabled) return;
@@ -267,6 +288,9 @@ function renderDetail(row) {
   detail.replaceChildren(node("dt", "사건 종류"), node("dd", row.case_category || "확인되지 않음"));
   if (row.higher_case_origin) {
     detail.append(node("dt", "자동 등록 출처"), node("dd", row.higher_case_origin));
+  }
+  if (row.counterclaims?.length) {
+    detail.append(node("dt", "반소 사건번호"), node("dd", row.counterclaims.join("\n")));
   }
   if (row.state === "other_counsel") {
     detail.append(node("dt", "조회 상태"), node("dd", "다른 대리인이 확인돼 자동 조회를 종료했습니다. 지금 확인을 누르면 최신 진행 내역을 볼 수 있습니다."));

@@ -29,6 +29,11 @@ use std::{
 #[path = "case_activity.rs"]
 mod case_activity;
 pub use case_activity::ChangeFilter;
+#[path = "ecourt_xlsx.rs"]
+mod ecourt_xlsx;
+pub use ecourt_xlsx::{
+    read_workbook as read_ecourt_workbook, MAX_UPLOAD_BYTES as MAX_ECOURT_UPLOAD,
+};
 
 #[derive(Clone)]
 pub struct Store {
@@ -154,6 +159,15 @@ pub fn set_meta(db: &Connection, key: &str, value: impl serde::Serialize) -> Res
     Ok(())
 }
 
+fn create_case(db: &Connection, case: &CaseInput, at: f64) -> Result<String> {
+    let id = hex::encode(random::<16>()?);
+    db.execute(
+        "INSERT INTO cases (id,court,case_number,party,next_check,created,representative) VALUES (?1,?2,?3,?4,?5,?5,?6)",
+        params![id,case.court,case.case_number,case.party,at,case.representative.as_deref().unwrap_or_default()],
+    )?;
+    Ok(id)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
@@ -237,10 +251,7 @@ impl Store {
                     }
                     id
                 } else {
-                    let id = hex::encode(random::<16>()?);
-                    db.execute("INSERT INTO cases (id,court,case_number,party,next_check,created,representative) VALUES (?1,?2,?3,?4,?5,?5,?6)",
-                        params![id,case.court,case.case_number,case.party,at,case.representative.as_deref().unwrap_or_default()])?;
-                    id
+                    create_case(db, case, at)?
                 };
                 ids.push(id);
             }
@@ -511,6 +522,8 @@ impl Store {
         let pages = count.div_ceil(size).max(1);
         let page = page.min(pages);
         let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error,
+            (SELECT json_group_array(counterclaim_number ORDER BY counterclaim_number)
+             FROM case_counterclaims x WHERE x.case_id=c.id AND x.court=c.court AND x.main_number=c.case_number) AS counterclaims,
             EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending') AS bulk_pending
             FROM cases c LEFT JOIN (SELECT e.case_id, SUM(e.payload_hash!=e.synced_hash) AS pending, MAX(e.last_error) AS error
                 FROM events e JOIN cases owner ON owner.id=e.case_id
@@ -548,6 +561,7 @@ impl Store {
             cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
                 "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":state,
                 "higher_case_origin":row.get::<_,String>("higher_case_origin")?,
+                "counterclaims":serde_json::from_str::<Vec<String>>(&row.get::<_, String>("counterclaims")?)?,
                 "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
