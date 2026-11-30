@@ -54,25 +54,23 @@ function renderWorkspaceCalendar() {
   for (const label of ["일", "월", "화", "수", "목", "금", "토"]) {
     cells.append(node("span", label, "calendar-weekday"));
   }
-  for (let blank = 0; blank < weekday; blank++) {
-    const cell = node("span");
-    cell.setAttribute("aria-hidden", "true");
-    cells.append(cell);
-  }
-  for (let number = 1; number <= length; number++) {
-    const day = `${month}-${String(number).padStart(2, "0")}`;
+  const trailing = (7 - (weekday + length) % 7) % 7;
+  for (let offset = 1 - weekday; offset <= length + trailing; offset++) {
+    const date = new Date(Date.UTC(year, index - 1, offset));
+    const day = date.toISOString().slice(0, 10);
     const entries = byDay.get(day) || [];
     const cell = node("button", undefined, "calendar-day");
     cell.type = "button";
     cell.dataset.day = day;
+    if (offset < 1 || offset > length) cell.classList.add("calendar-outside-month");
     cell.setAttribute("aria-label", `${calendarDateLabel(day)}, 일정 ${entries.length}건`);
     if (day === today) cell.setAttribute("aria-current", "date");
-    cell.append(node("span", String(number), "calendar-date"));
+    cell.append(node("span", String(date.getUTCDate()), "calendar-date"));
     if (entries.length) {
       cell.append(node("span", String(entries.length), "calendar-count"));
       const previews = node("span", undefined, "calendar-previews");
       previews.setAttribute("aria-hidden", "true");
-      for (const {case:record, hearing, deadline} of entries.slice(0, 2)) {
+      for (const {case:record, hearing, deadline} of entries) {
         const preview = node("span", undefined, deadline ? "calendar-preview deadline" : "calendar-preview");
         const schedule = [hearing.clock, hearing.kind].filter(Boolean).join(" ");
         preview.title = [schedule, record.party, record.court].join("\n");
@@ -95,7 +93,7 @@ async function loadWorkspaceCalendar(day) {
   const card = $("workspace-calendar");
   card.hidden = false;
   const target = day || calendarState.selected || seoulToday();
-  const month = target.slice(0, 7);
+  const month = day || !calendarState.month ? target.slice(0, 7) : calendarState.month;
   if (month !== calendarState.month) {
     Object.assign(calendarState, {month, selected:target, byDay:new Map(), dataKey:null});
     renderWorkspaceCalendar();
@@ -109,7 +107,7 @@ async function loadWorkspaceCalendar(day) {
   if (calendarState.dataKey === null) status.textContent = "일정을 불러오는 중입니다.";
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
-    const data = await api("/workspace/calendar?" + new URLSearchParams({month}), undefined, signal);
+    const data = await api("/workspace/calendar?" + new URLSearchParams({month, full_weeks:"true"}), undefined, signal);
     if (calendarState.request !== request) return;
     const key = JSON.stringify(data.items);
     if (key !== calendarState.dataKey) {

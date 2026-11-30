@@ -482,6 +482,8 @@ async fn workspace_changes(
 #[derive(Deserialize)]
 struct CalendarMonth {
     month: String,
+    #[serde(default)]
+    full_weeks: bool,
 }
 
 async fn workspace_calendar(
@@ -496,7 +498,7 @@ async fn workspace_calendar(
         })
         .ok_or_else(|| invalid("달력의 연도와 월을 확인하세요."))?;
     Ok(Json(
-        blocking(move || app.store.workspace_calendar(date)).await?,
+        blocking(move || app.store.workspace_calendar(date, query.full_weeks)).await?,
     ))
 }
 
