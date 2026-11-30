@@ -3,6 +3,7 @@ use crate::{
     court,
     diagnostics::{console, error_kind},
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
+    releases,
     store::{
         read_ecourt_workbook, CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase, Store,
         MAX_ECOURT_UPLOAD,
@@ -19,9 +20,14 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
-use serde::Deserialize;
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
 use subtle::ConstantTimeEq;
 
 pub type Reply<T> = std::result::Result<T, Failure>;
@@ -145,6 +151,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/settings/ecourt-import", post(commit_ecourt_import))
         .route("/api/workspace", get(workspace))
         .route("/api/workspace/changes", get(workspace_changes))
+        .route("/api/workspace/calendar", get(workspace_calendar))
         .route("/api/cases", get(cases).post(add))
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
@@ -362,12 +369,34 @@ async fn bootstrap(
     blocking(move|| {
         let s=&app.settings;
         Ok(Json(json!({"csrf_token":app.auth.csrf(&session.0),"timezone":s.timezone.name(),"session_days":s.session_days,
-            "build":app.build,"diagnostics_available":true,"google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
+            "build":app.build,"release_notes":recent_release_notes(app.build["version"].as_str()),"diagnostics_available":true,
+            "google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
-            "case_workspace":true,"case_editing":true,"ecourt_import":true,
+            "case_workspace":true,"workspace_calendar":true,"case_editing":true,"ecourt_import":true,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReleaseNote {
+    version: String,
+    changes: Vec<String>,
+}
+
+fn recent_release_notes(installed: Option<&str>) -> Vec<&'static ReleaseNote> {
+    static HISTORY: LazyLock<Vec<ReleaseNote>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../release-notes.json")).unwrap_or_default()
+    });
+    let installed = installed.and_then(releases::version);
+    HISTORY
+        .iter()
+        .filter(|entry| {
+            releases::version(&entry.version)
+                .is_some_and(|version| installed.is_none_or(|installed| version <= installed))
+        })
+        .take(5)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -447,6 +476,27 @@ async fn workspace_changes(
 ) -> Reply<Json<Value>> {
     Ok(Json(
         blocking(move || app.store.case_changes(query.kind, query.before)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CalendarMonth {
+    month: String,
+}
+
+async fn workspace_calendar(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CalendarMonth>,
+) -> Reply<Json<Value>> {
+    let date = NaiveDate::parse_from_str(&format!("{}-01", query.month), "%Y-%m-%d")
+        .ok()
+        .filter(|date| {
+            date.format("%Y-%m").to_string() == query.month
+                && ("1900-01"..="9998-12").contains(&query.month.as_str())
+        })
+        .ok_or_else(|| invalid("달력의 연도와 월을 확인하세요."))?;
+    Ok(Json(
+        blocking(move || app.store.workspace_calendar(date)).await?,
     ))
 }
 

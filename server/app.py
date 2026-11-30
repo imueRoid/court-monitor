@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from court_client import CaseNumber, CourtError
+from release_notes import recent_release_notes
 from .config import Settings
 from .build_info import get_build_info
 from .auth import Auth
@@ -202,6 +203,7 @@ def create_app(settings=None, *, start_worker=True, worker_factory=Worker):
     def bootstrap(request: Request):
         return {"csrf_token": auth.csrf_token(auth.token(request)), "timezone": settings.timezone,
                 "session_days": settings.session_days, "build": build,
+                "release_notes": recent_release_notes(build["version"]),
                 "google": google.status(),
                 "courts": store.get_meta("courts", []), "calendar_configured": worker.calendar.configured,
                 "verdict_checks_per_day": settings.verdict_checks_per_day,

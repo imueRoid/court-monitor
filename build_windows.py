@@ -7,6 +7,7 @@ import ddddocr
 import PyInstaller.__main__
 from desktop_monitor import tray_image
 from desktop_updates import VERSION_FILE, installed_version, version_parts
+from release_notes import NOTES_FILE
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -29,6 +30,7 @@ if __name__ == "__main__":
             "--collect-data", "tzdata", "--hidden-import", "pystray._win32",
             "--add-data", f"{model};ddddocr", "--add-data", f"{root / 'WINDOWS-PC.md'};.",
             "--add-data", f"{version_file};.",
+            "--add-data", f"{root / NOTES_FILE};{NOTES_FILE.parent}",
             "--exclude-module", "fastapi", "--exclude-module", "uvicorn", "--exclude-module", "starlette",
             "--exclude-module", "playwright", "--exclude-module", "pytest",
             str(root / "desktop_monitor.py"),
