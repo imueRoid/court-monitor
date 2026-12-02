@@ -29,6 +29,9 @@ use std::{
 #[path = "case_activity.rs"]
 mod case_activity;
 pub use case_activity::ChangeFilter;
+#[path = "case_refresh.rs"]
+mod case_refresh;
+pub use case_refresh::RefreshPolicy;
 #[path = "ecourt_xlsx.rs"]
 mod ecourt_xlsx;
 pub use ecourt_xlsx::{
@@ -166,6 +169,34 @@ fn create_case(db: &Connection, case: &CaseInput, at: f64) -> Result<String> {
         params![id,case.court,case.case_number,case.party,at,case.representative.as_deref().unwrap_or_default()],
     )?;
     Ok(id)
+}
+
+fn lease_case(db: &Connection, id: String, at: f64) -> Result<CaseJob> {
+    let (court, number, party, representative): (String, String, String, String) = db.query_row(
+        "SELECT court,case_number,party,representative FROM cases WHERE id=?1",
+        [&id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let lawyer_name = if representative.is_empty() {
+        meta::<String>(db, "lawyer_name")?.unwrap_or_default()
+    } else {
+        representative
+    };
+    let tracked_party = represented_party(db, &id, &party)?;
+    let lease = hex::encode(random::<16>()?);
+    db.execute(
+        "UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",
+        params![at + 600.0, lease, id],
+    )?;
+    Ok(CaseJob {
+        id,
+        court,
+        number,
+        party,
+        tracked_party,
+        lawyer_name,
+        lease,
+    })
 }
 
 impl Store {
@@ -579,7 +610,7 @@ impl Store {
         Ok(
             json!({"cases":cases,"total":count,"scope_total":scope_total,"page":page,"page_size":size,"pages":pages,
             "metrics":{"total":total,"ongoing":ongoing,"monitoring":monitoring,"waiting":waiting,"pending":pending},
-            "bulk_refresh":bulk_refresh_status(&db)?,
+            "bulk_refresh":bulk_refresh_status(&db)?,"refresh_schedule":case_refresh::refresh_state(&db)?.policy,
             "worker_heartbeat":meta::<Value>(&db,"worker_heartbeat")?,"calendar_configured":calendar_configured}),
         )
     }
@@ -708,7 +739,10 @@ impl Store {
 
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
-            let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
+            let refresh = case_refresh::refresh_state(db)?;
+            if refresh.policy != RefreshPolicy::Default {
+                return case_refresh::claim_configured(db, at, refresh);
+            }
             let mut stmt = db.prepare("WITH due(id,due_at) AS (
                 SELECT id,next_check FROM cases WHERE next_check<=?1 AND (manual OR (active AND state!='other_counsel'))
                 UNION ALL
@@ -716,8 +750,7 @@ impl Store {
                  WHERE b.outcome='pending' AND c.active AND c.state!='other_counsel'
                    AND (c.next_check IS NULL OR c.next_check>?1)
             )
-            SELECT c.id,c.court,c.case_number,c.party,c.state,c.manual,c.verdict_count_day,c.verdict_count,
-                c.next_check,c.representative,
+            SELECT c.id,c.state,c.manual,c.verdict_count_day,c.verdict_count,c.next_check,
                 EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending')
             FROM due JOIN cases c ON c.id=due.id WHERE c.lease_until<=?1 ORDER BY due.due_at,c.id")?;
             let mut rows = stmt.query([at])?;
@@ -725,10 +758,10 @@ impl Store {
             let today = moment.date_naive().to_string();
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
-                if r.get::<_,String>(4)? == "awaiting_order" && !r.get::<_,bool>(5)?
-                    && !r.get::<_,bool>(10)?
-                    && !regular_check_due(r.get::<_,f64>(8)?) {
-                    let capped = r.get::<_,String>(6)? == today && r.get::<_,u32>(7)? >= s.verdict_checks_per_day;
+                if r.get::<_,String>(1)? == "awaiting_order" && !r.get::<_,bool>(2)?
+                    && !r.get::<_,bool>(6)?
+                    && !regular_check_due(r.get::<_,f64>(5)?) {
+                    let capped = r.get::<_,String>(3)? == today && r.get::<_,u32>(4)? >= s.verdict_checks_per_day;
                     if capped || moment.hour() < s.watch_start_hour || moment.hour() >= s.watch_end_hour {
                         let due = if !capped && moment.hour()<s.watch_start_hour { at_hour(moment,s.watch_start_hour) }
                             else { tomorrow(moment,s.watch_start_hour) };
@@ -736,13 +769,7 @@ impl Store {
                         continue;
                     }
                 }
-                let representative: String = r.get(9)?;
-                let lawyer_name = if representative.is_empty() { default_lawyer.clone() } else { representative };
-                let party: String = r.get(3)?;
-                let tracked_party = represented_party(db, &id, &party)?;
-                let job = CaseJob { id, court:r.get(1)?,number:r.get(2)?,party,tracked_party,lawyer_name,lease:hex::encode(random::<16>()?) };
-                db.execute("UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",params![at+600.0,job.lease,job.id])?;
-                return Ok(Some(job));
+                return lease_case(db, id, at).map(Some);
             }
             Ok(None)
         })
@@ -753,6 +780,7 @@ impl Store {
             let row = db.query_row("SELECT manual,verdict_day,verdict_count,verdict_count_day,snapshot,representative,active,state FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?))).optional()?;
             let Some((manual,day,count,count_day,snapshot,representative,active,state)) = row else { return Ok(()); };
+            case_refresh::finish_configured(db, job, now())?;
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
             let current_lawyer = if representative.is_empty() { &default_lawyer } else { &representative };
             if state != "other_counsel" && current_lawyer != &job.lawyer_name {
@@ -844,6 +872,7 @@ impl Store {
             let row = db.query_row("SELECT failures,manual,state,verdict_count,verdict_count_day,snapshot FROM cases WHERE id=?1 AND lease_token=?2",
                 params![job.id,job.lease], |r| Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
             let Some((failures,manual,state,mut count,mut count_day,snapshot)) = row else {return Ok(());};
+            case_refresh::finish_configured(db, job, now())?;
             finish_bulk_check(db, &job.id, "failed")?;
             let message: String = message.chars().take(1000).collect();
             if state == "other_counsel" {

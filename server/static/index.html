@@ -178,6 +178,23 @@
       </section>
     </section>
     <section id="settings-panel" role="tabpanel" aria-labelledby="settings-tab" tabindex="0" hidden>
+      <section class="card" id="refresh-schedule-card" aria-labelledby="refresh-schedule-heading" hidden>
+        <h2 id="refresh-schedule-heading">사건 자동 조회</h2>
+        <form id="refresh-schedule-form">
+          <label>조회 방식
+            <select id="refresh-mode">
+              <option value="default">기본 조회</option>
+              <option value="sequential">간격을 둔 순차 조회</option>
+              <option value="scheduled">지정 시각 조회</option>
+            </select>
+          </label>
+          <label id="refresh-interval-field" hidden>사건 사이 간격(분)<input id="refresh-interval" type="number" min="1" max="1440" step="1" value="5" required disabled></label>
+          <label id="refresh-hours-field" hidden>조회 시각(한국시간)<input id="refresh-hours" type="text" maxlength="100" placeholder="7, 8, 10, 14, 16, 18, 19" aria-describedby="refresh-schedule-hint" required disabled></label>
+          <button type="submit" id="refresh-schedule-save">저장</button>
+        </form>
+        <p id="refresh-schedule-hint" class="hint"></p>
+        <p id="refresh-schedule-status" role="status"></p>
+      </section>
       <section class="card" id="ecourt-import-card" hidden aria-labelledby="ecourt-import-heading">
         <h2 id="ecourt-import-heading">전자소송 엑셀 가져오기</h2>
         <form id="ecourt-import-form">

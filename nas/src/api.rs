@@ -5,8 +5,8 @@ use crate::{
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
     releases,
     store::{
-        read_ecourt_workbook, CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase, Store,
-        MAX_ECOURT_UPLOAD,
+        read_ecourt_workbook, CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase,
+        RefreshPolicy, Store, MAX_ECOURT_UPLOAD,
     },
     web::{error, same_origin, App},
 };
@@ -144,6 +144,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/password", post(password))
         .route("/api/settings/lawyer", post(default_lawyer))
         .route("/api/settings/hearing-gap", post(hearing_gap))
+        .route("/api/settings/refresh-schedule", post(refresh_schedule))
         .route(
             "/api/settings/ecourt-import/preview",
             post(preview_ecourt_import),
@@ -373,6 +374,7 @@ async fn bootstrap(
             "google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
             "case_workspace":true,"workspace_calendar":true,"case_editing":true,"ecourt_import":true,
+            "refresh_schedule":app.store.refresh_policy()?,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -505,6 +507,18 @@ async fn workspace_calendar(
 #[derive(Deserialize)]
 struct HearingGap {
     minutes: u32,
+}
+
+async fn refresh_schedule(
+    State(app): State<Arc<App>>,
+    Json(input): Json<RefreshPolicy>,
+) -> Reply<Json<RefreshPolicy>> {
+    let policy = input
+        .normalized()
+        .ok_or_else(|| invalid("조회 간격은 1~1440분, 지정 시각은 0~23시로 입력하세요."))?;
+    let saved = policy.clone();
+    blocking(move || app.store.set_refresh_policy(saved, crate::store::now())).await?;
+    Ok(Json(policy))
 }
 
 async fn hearing_gap(

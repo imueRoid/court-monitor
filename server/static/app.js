@@ -103,6 +103,70 @@ function caseBadge(row) {
   return node("span", labels[label], waiting ? "badge wait" : "badge");
 }
 function notice(text,warn=false){$("notice").textContent=text;$("notice").classList.toggle("warn",warn);}
+
+function refreshScheduleText(policy) {
+  if (policy?.mode === "sequential") return `순차 자동 조회 중 · 사건 사이 ${policy.minutes}분`;
+  if (policy?.mode === "scheduled") {
+    const hours = policy.hours.map(hour => `${String(hour).padStart(2, "0")}시`);
+    return `자동 조회 시각 · 한국시간 ${hours.join("·")}`;
+  }
+  return "자동 확인 중 · 한국시간 09시·11시·14시·17시 · 법원에서 확정일이 확인되면 자동 종료";
+}
+
+function updateRefreshScheduleFields() {
+  const mode = $("refresh-mode").value;
+  $("refresh-interval-field").hidden = $("refresh-interval").disabled = mode !== "sequential";
+  $("refresh-hours-field").hidden = $("refresh-hours").disabled = mode !== "scheduled";
+  $("refresh-schedule-hint").textContent = {
+    default: "한국시간 09시·11시·14시·17시 기본 조회와 기일·선고에 따른 추가 조회를 적용합니다.",
+    sequential: "추적 사건을 등록 순서대로 조회하며, 한 건이 끝나면 입력한 분만큼 기다립니다.",
+    scheduled: "24시간제 정각을 쉼표로 구분해 입력하세요. 예시 7, 8, 10, 14, 16, 18, 19",
+  }[mode];
+}
+
+function showRefreshScheduleSettings(policy) {
+  if (!policy) return;
+  $("refresh-schedule-card").hidden = false;
+  $("refresh-mode").value = policy.mode;
+  if (policy.mode === "sequential") $("refresh-interval").value = policy.minutes;
+  if (policy.mode === "scheduled") $("refresh-hours").value = policy.hours.join(", ");
+  updateRefreshScheduleFields();
+}
+
+$("refresh-mode").addEventListener("change", updateRefreshScheduleFields);
+$("refresh-schedule-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const status = $("refresh-schedule-status");
+  status.textContent = "";
+  status.classList.remove("error");
+  const mode = $("refresh-mode").value;
+  const policy = {mode};
+  if (mode === "sequential") policy.minutes = $("refresh-interval").valueAsNumber;
+  if (mode === "scheduled") {
+    const hours = $("refresh-hours").value.split(",").map(part => part.trim());
+    if (hours.length > 24 || hours.some(hour => !/^\d{1,2}$/.test(hour) || Number(hour) > 23)) {
+      status.textContent = "0~23 사이 시각을 쉼표로 구분해 입력하세요.";
+      status.classList.add("error");
+      return;
+    }
+    policy.hours = hours.map(Number);
+  }
+  const save = $("refresh-schedule-save");
+  save.disabled = true;
+  try {
+    state.config.refresh_schedule = await api("/settings/refresh-schedule", policy);
+    showRefreshScheduleSettings(state.config.refresh_schedule);
+    if (state.calendarConfigured) notice(refreshScheduleText(state.config.refresh_schedule));
+    renderCases();
+    status.textContent = "자동 조회 설정을 저장했습니다.";
+  } catch (error) {
+    status.textContent = error.message;
+    status.classList.add("error");
+  } finally {
+    save.disabled = false;
+  }
+});
+
 async function api(path, body, signal) {
   const options = {credentials:"same-origin", headers:{}, signal};
   if (body !== undefined) {
@@ -205,7 +269,15 @@ function renderCases(){
     const hearing=row.next_hearing;
     const day=node("td",hearing?hearingText(hearing):"확인된 차회 기일 없음");
     const checked=node("td",fmt(row.last_checked));
-    checked.append(node("div",`다음: ${row.state==="other_counsel"?"조회 종료":row.active?fmt(row.next_check):"일시중지"}`,"muted"));
+    let next = fmt(row.next_check);
+    if (row.state === "other_counsel") next = "조회 종료";
+    else if (!row.active) next = "일시중지";
+    else if (row.state !== "done" || row.next_check) {
+      const mode = state.config?.refresh_schedule?.mode;
+      if (mode === "sequential") next = "순차 조회 대기";
+      if (mode === "scheduled") next = "지정 시각 조회 대기";
+    }
+    checked.append(node("div", `다음: ${next}`, "muted"));
     const sync=node("td",row.calendar_pending?`${row.calendar_pending}건 대기`:"반영 완료 / 일정 없음");
     if(row.calendar_error)sync.append(node("div",row.calendar_error,"error"));
     const actions=node("td");
@@ -401,6 +473,7 @@ async function fetchCases(){
     throw error;
   }
   if(request!==state.request)return;
+  if (data.refresh_schedule && state.config) state.config.refresh_schedule = data.refresh_schedule;
   renderBulkRefresh(data.bulk_refresh);
   Object.assign(state,{scopeLoading:false,scopeTotal:data.scope_total,cases:data.cases,page:data.page,pages:data.pages,total:data.total,metrics:data.metrics});
   renderCases();
@@ -413,7 +486,7 @@ async function fetchCases(){
     else setCalendarConfigured(data.calendar_configured);
   }
   if(!data.calendar_configured)notice("Google Calendar가 아직 연결되지 않았습니다. 계정을 연결하면 대기 중인 일정을 반영합니다.",true);
-  else notice("자동 확인 중 · 한국시간 09시·11시·14시·17시 · 법원에서 확정일이 확인되면 자동 종료");
+  else notice(refreshScheduleText(state.config?.refresh_schedule));
 }
 function searchCases(){clearTimeout(searchTimer);state.exactCase=null;state.query=$("case-search").value.trim();state.page=1;state.selected=null;reload().catch(error=>notice(error.message,true));}
 $("clear-exact-case").addEventListener("click",searchCases);
@@ -574,6 +647,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     $("diagnostics-card").hidden = !config.diagnostics_available;
     $("default-lawyer-card").hidden = typeof config.lawyer_name !== "string";
     $("default-lawyer-name").value = config.lawyer_name ?? "";
+    showRefreshScheduleSettings(config.refresh_schedule);
     const version = $("build-version");
     if (config.build?.version) {
       version.textContent = `v${config.build.version}`;
