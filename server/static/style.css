@@ -139,3 +139,9 @@
   .calendar-preview{font-size:10px;padding:2px}
   .calendar-preview-schedule{display:none}
 }
+
+#refresh-schedule-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px}
+#refresh-schedule-form label{flex:0 1 20rem;min-width:0}
+#refresh-mode{display:block;font:inherit;width:100%;margin-top:8px;padding:11px 12px;color:#152d3a;background:#fff;border:1px solid #bfcdd3;border-radius:6px}
+#refresh-schedule-status:empty{margin:0}
+@media(max-width:540px){#refresh-schedule-form label{flex-basis:100%}#refresh-schedule-form input,#refresh-mode{font-size:16px}}

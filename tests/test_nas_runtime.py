@@ -160,6 +160,15 @@ class NativeNasTests(unittest.TestCase):
                 self.assertTrue(bootstrap["case_workspace"])
                 self.assertTrue(bootstrap["workspace_calendar"])
                 self.assertEqual(bootstrap["release_notes"], [])
+                policy_url = base + "/api/settings/refresh-schedule"
+                self.assertEqual(bootstrap["refresh_schedule"], {"mode": "default"})
+                self.assertEqual(session.post(policy_url, json={"mode": "default"}, timeout=2).status_code, 403)
+                invalid_policy = session.post(policy_url, headers=headers, json={"mode": "scheduled", "hours": [24]}, timeout=2)
+                self.assertEqual(invalid_policy.status_code, 422)
+                saved_policy = session.post(policy_url, headers=headers, json={"mode": "scheduled", "hours": [14, 7, 7, 0]}, timeout=2)
+                self.assertEqual(saved_policy.json(), {"mode": "scheduled", "hours": [0, 7, 14]})
+                self.assertEqual(session.get(base + "/api/cases", timeout=2).json()["refresh_schedule"], saved_policy.json())
+                self.assertEqual(session.post(policy_url, headers=headers, json={"mode": "default"}, timeout=2).json(), {"mode": "default"})
                 schedule_url = base + "/api/workspace/calendar"
                 self.assertEqual(requests.get(schedule_url, params={"month": "2026-12"}, timeout=2).status_code, 401)
                 self.assertEqual(session.get(schedule_url, params={"month": "2026-13"}, timeout=2).status_code, 422)
