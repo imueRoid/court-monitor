@@ -188,7 +188,7 @@
               <option value="scheduled">지정 시각 조회</option>
             </select>
           </label>
-          <label id="refresh-interval-field" hidden>사건 사이 간격(분)<input id="refresh-interval" type="number" min="1" max="1440" step="1" value="5" required disabled></label>
+          <label id="refresh-interval-field" hidden>사건 사이 간격(초)<input id="refresh-interval" type="number" min="1" max="86400" step="1" value="300" aria-describedby="refresh-schedule-hint" required disabled></label>
           <label id="refresh-hours-field" hidden>조회 시각(한국시간)<input id="refresh-hours" type="text" maxlength="100" placeholder="7, 8, 10, 14, 16, 18, 19" aria-describedby="refresh-schedule-hint" required disabled></label>
           <button type="submit" id="refresh-schedule-save">저장</button>
         </form>
