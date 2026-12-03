@@ -105,7 +105,7 @@ function caseBadge(row) {
 function notice(text,warn=false){$("notice").textContent=text;$("notice").classList.toggle("warn",warn);}
 
 function refreshScheduleText(policy) {
-  if (policy?.mode === "sequential") return `순차 자동 조회 중 · 사건 사이 ${policy.minutes}분`;
+  if (policy?.mode === "sequential") return `순차 자동 조회 중 · 사건 사이 ${policy.seconds ?? policy.minutes * 60}초`;
   if (policy?.mode === "scheduled") {
     const hours = policy.hours.map(hour => `${String(hour).padStart(2, "0")}시`);
     return `자동 조회 시각 · 한국시간 ${hours.join("·")}`;
@@ -119,16 +119,20 @@ function updateRefreshScheduleFields() {
   $("refresh-hours-field").hidden = $("refresh-hours").disabled = mode !== "scheduled";
   $("refresh-schedule-hint").textContent = {
     default: "한국시간 09시·11시·14시·17시 기본 조회와 기일·선고에 따른 추가 조회를 적용합니다.",
-    sequential: "추적 사건을 등록 순서대로 조회하며, 한 건이 끝나면 입력한 분만큼 기다립니다.",
+    sequential: "추적 사건을 등록 순서대로 조회하며, 한 건이 끝나면 입력한 초만큼 기다립니다.",
     scheduled: "24시간제 정각을 쉼표로 구분해 입력하세요. 예시 7, 8, 10, 14, 16, 18, 19",
   }[mode];
+  const gap = state.config?.court_request_gap_seconds;
+  if (mode === "sequential" && gap) {
+    $("refresh-schedule-hint").textContent += ` 법원 조회 시작 사이에는 최소 ${gap}초 간격이 적용됩니다.`;
+  }
 }
 
 function showRefreshScheduleSettings(policy) {
   if (!policy) return;
   $("refresh-schedule-card").hidden = false;
   $("refresh-mode").value = policy.mode;
-  if (policy.mode === "sequential") $("refresh-interval").value = policy.minutes;
+  if (policy.mode === "sequential") $("refresh-interval").value = policy.seconds ?? policy.minutes * 60;
   if (policy.mode === "scheduled") $("refresh-hours").value = policy.hours.join(", ");
   updateRefreshScheduleFields();
 }
@@ -141,7 +145,7 @@ $("refresh-schedule-form").addEventListener("submit", async event => {
   status.classList.remove("error");
   const mode = $("refresh-mode").value;
   const policy = {mode};
-  if (mode === "sequential") policy.minutes = $("refresh-interval").valueAsNumber;
+  if (mode === "sequential") policy.seconds = $("refresh-interval").valueAsNumber;
   if (mode === "scheduled") {
     const hours = $("refresh-hours").value.split(",").map(part => part.trim());
     if (hours.length > 24 || hours.some(hour => !/^\d{1,2}$/.test(hour) || Number(hour) > 23)) {

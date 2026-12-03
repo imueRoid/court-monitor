@@ -163,6 +163,11 @@ class NativeNasTests(unittest.TestCase):
                 policy_url = base + "/api/settings/refresh-schedule"
                 self.assertEqual(bootstrap["refresh_schedule"], {"mode": "default"})
                 self.assertEqual(session.post(policy_url, json={"mode": "default"}, timeout=2).status_code, 403)
+                invalid_interval = session.post(policy_url, headers=headers, json={"mode": "sequential", "seconds": 0}, timeout=2)
+                self.assertEqual(invalid_interval.status_code, 422)
+                saved_interval = session.post(policy_url, headers=headers, json={"mode": "sequential", "seconds": 17}, timeout=2)
+                self.assertEqual(saved_interval.json()["seconds"], 17)
+                self.assertEqual(session.get(base + "/api/bootstrap", timeout=2).json()["refresh_schedule"]["seconds"], 17)
                 invalid_policy = session.post(policy_url, headers=headers, json={"mode": "scheduled", "hours": [24]}, timeout=2)
                 self.assertEqual(invalid_policy.status_code, 422)
                 saved_policy = session.post(policy_url, headers=headers, json={"mode": "scheduled", "hours": [14, 7, 7, 0]}, timeout=2)

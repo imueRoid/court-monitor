@@ -374,7 +374,7 @@ async fn bootstrap(
             "google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
             "case_workspace":true,"workspace_calendar":true,"case_editing":true,"ecourt_import":true,
-            "refresh_schedule":app.store.refresh_policy()?,
+            "refresh_schedule":app.store.refresh_policy()?,"court_request_gap_seconds":s.request_gap_seconds,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
     }).await
@@ -515,7 +515,7 @@ async fn refresh_schedule(
 ) -> Reply<Json<RefreshPolicy>> {
     let policy = input
         .normalized()
-        .ok_or_else(|| invalid("조회 간격은 1~1440분, 지정 시각은 0~23시로 입력하세요."))?;
+        .ok_or_else(|| invalid("조회 간격은 1~86,400초, 지정 시각은 0~23시로 입력하세요."))?;
     let saved = policy.clone();
     blocking(move || app.store.set_refresh_policy(saved, crate::store::now())).await?;
     Ok(Json(policy))

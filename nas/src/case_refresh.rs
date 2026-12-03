@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 const KEY: &str = "case_refresh";
+const SECONDS_KEY: &str = "case_refresh_seconds";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -14,7 +15,10 @@ pub enum RefreshPolicy {
     #[default]
     Default,
     Sequential {
+        #[serde(default)]
         minutes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
     },
     Scheduled {
         hours: Vec<u32>,
@@ -24,7 +28,14 @@ pub enum RefreshPolicy {
 impl RefreshPolicy {
     pub fn normalized(mut self) -> Option<Self> {
         match &mut self {
-            Self::Sequential { minutes } if !(1..=1440).contains(minutes) => return None,
+            Self::Sequential { minutes, seconds } => {
+                let interval = (*seconds).or_else(|| minutes.checked_mul(60))?;
+                if !(1..=86_400).contains(&interval) {
+                    return None;
+                }
+                *seconds = Some(interval);
+                *minutes = interval.div_ceil(60);
+            }
             Self::Scheduled { hours } => {
                 if hours.is_empty() || hours.len() > 24 || hours.iter().any(|&hour| hour > 23) {
                     return None;
@@ -61,8 +72,24 @@ pub(super) struct RefreshState {
     slot_finished: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+struct SecondsSetting {
+    enabled_at: f64,
+    seconds: u32,
+}
+
 pub(super) fn refresh_state(db: &Connection) -> Result<RefreshState> {
-    Ok(meta(db, KEY)?.unwrap_or_default())
+    let mut state: RefreshState = meta(db, KEY)?.unwrap_or_default();
+    if let RefreshPolicy::Sequential { minutes, seconds } = &mut state.policy {
+        if seconds.is_none() {
+            // An older app can update the cursor and omit seconds during rollback.
+            *seconds = meta::<SecondsSetting>(db, SECONDS_KEY)?
+                .filter(|saved| saved.enabled_at == state.enabled_at)
+                .map(|saved| saved.seconds)
+                .or_else(|| minutes.checked_mul(60));
+        }
+    }
+    Ok(state)
 }
 
 impl Store {
@@ -74,6 +101,20 @@ impl Store {
         self.write(|db| {
             if refresh_state(db)?.policy == policy {
                 return Ok(());
+            }
+            if let RefreshPolicy::Sequential {
+                seconds: Some(seconds),
+                ..
+            } = policy
+            {
+                set_meta(
+                    db,
+                    SECONDS_KEY,
+                    SecondsSetting {
+                        enabled_at: at,
+                        seconds,
+                    },
+                )?;
             }
             set_meta(
                 db,
@@ -207,8 +248,12 @@ pub(super) fn finish_configured(db: &Connection, job: &CaseJob, finished_at: f64
         .filter(|pending| pending.lease == job.lease)
     {
         state.cursor = Some(pending.cursor);
-        if let RefreshPolicy::Sequential { minutes } = state.policy {
-            state.ready_at = finished_at + f64::from(minutes) * 60.0;
+        if let RefreshPolicy::Sequential {
+            seconds: Some(seconds),
+            ..
+        } = state.policy
+        {
+            state.ready_at = finished_at + f64::from(seconds);
         }
         set_meta(db, KEY, state)?;
     }
@@ -266,7 +311,15 @@ mod tests {
         let settings = Settings::from_env()?;
         let start = 1_800_000_000.0;
         let ids = tracked_cases(&store, start)?;
-        store.set_refresh_policy(RefreshPolicy::Sequential { minutes: 3 }, start)?;
+        store.set_refresh_policy(
+            RefreshPolicy::Sequential {
+                minutes: 0,
+                seconds: Some(13),
+            }
+            .normalized()
+            .unwrap(),
+            start,
+        )?;
 
         let first = store.claim_case(start, &settings)?.unwrap();
         assert_eq!(first.id, ids[0]);
@@ -276,16 +329,16 @@ mod tests {
         assert_eq!(retried.id, first.id);
         assert_ne!(retried.lease, first.lease);
         finish(&store, &retried, start + 630.0)?;
-        assert!(store.claim_case(start + 809.0, &settings)?.is_none());
+        assert!(store.claim_case(start + 639.0, &settings)?.is_none());
 
         store.write(|db| {
             db.execute(
                 "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
-                params![start + 800.0, ids[3]],
+                params![start + 640.0, ids[3]],
             )?;
             Ok(())
         })?;
-        let requested = store.claim_case(start + 800.0, &settings)?.unwrap();
+        let requested = store.claim_case(start + 640.0, &settings)?.unwrap();
         assert_eq!(requested.id, ids[3]);
         let finalized = Observation {
             summary: [
@@ -296,15 +349,16 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        store.complete(&requested, finalized, start + 800.0, &settings)?;
+        store.complete(&requested, finalized, start + 640.0, &settings)?;
+        assert!(store.claim_case(start + 642.0, &settings)?.is_none());
 
-        for (index, time) in [(1, 810.0), (2, 1010.0), (0, 1210.0)] {
+        for (index, time) in [(1, 643.0), (2, 676.0), (0, 709.0)] {
             let job = store.claim_case(start + time, &settings)?.unwrap();
             assert_eq!(job.id, ids[index]);
             finish(&store, &job, start + time + 20.0)?;
         }
-        store.set_refresh_policy(RefreshPolicy::Default, start + 1220.0)?;
-        assert!(store.claim_case(start + 1220.0, &settings)?.is_some());
+        store.set_refresh_policy(RefreshPolicy::Default, start + 730.0)?;
+        assert!(store.claim_case(start + 730.0, &settings)?.is_some());
         Ok(())
     }
 
@@ -344,9 +398,65 @@ mod tests {
         assert!(RefreshPolicy::Scheduled { hours: vec![24] }
             .normalized()
             .is_none());
-        assert!(RefreshPolicy::Sequential { minutes: 0 }
-            .normalized()
-            .is_none());
+        assert!(RefreshPolicy::Sequential {
+            minutes: 0,
+            seconds: Some(0)
+        }
+        .normalized()
+        .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn converts_existing_minutes_and_recovers_seconds_after_rollback() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        store.set_meta(
+            KEY,
+            RefreshState {
+                enabled_at: 100.0,
+                ready_at: 550.0,
+                policy: RefreshPolicy::Sequential {
+                    minutes: 3,
+                    seconds: None,
+                },
+                ..RefreshState::default()
+            },
+        )?;
+        let initial = refresh_state(&store.connection()?)?;
+        assert_eq!(initial.ready_at, 550.0);
+        assert_eq!(
+            initial.policy,
+            RefreshPolicy::Sequential {
+                minutes: 3,
+                seconds: Some(180)
+            }
+        );
+
+        let next = RefreshPolicy::Sequential {
+            minutes: 0,
+            seconds: Some(17),
+        }
+        .normalized()
+        .unwrap();
+        store.set_refresh_policy(next.clone(), 600.0)?;
+        let mut old_state = store.meta::<serde_json::Value>(KEY)?.unwrap();
+        let old_policy = old_state["policy"].as_object_mut().unwrap();
+        assert_eq!(old_policy["minutes"], 1);
+        old_policy.remove("seconds");
+        store.set_meta(KEY, &old_state)?;
+        assert_eq!(store.refresh_policy()?, next);
+
+        old_state["enabled_at"] = serde_json::json!(700.0);
+        old_state["policy"]["minutes"] = serde_json::json!(4);
+        store.set_meta(KEY, &old_state)?;
+        assert_eq!(
+            store.refresh_policy()?,
+            RefreshPolicy::Sequential {
+                minutes: 4,
+                seconds: Some(240)
+            }
+        );
         Ok(())
     }
 }
