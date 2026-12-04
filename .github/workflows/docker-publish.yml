@@ -187,7 +187,7 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_desktop*.py' -v
       - name: Test the shared server on Windows
         working-directory: nas
-        run: cargo test --locked --bin court-monitor-windows
+        run: cargo test --release --locked --bin court-monitor-windows
       - name: Build the Windows executable
         run: python build_windows.py --version "$env:APP_VERSION"
       - name: Build the Windows installer

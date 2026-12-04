@@ -42,7 +42,7 @@ if __name__ == "__main__":
     runtime = Path(onnxruntime.__file__).parent / "capi"
     # A new staging directory avoids OneDrive locks when replacing build folders.
     with tempfile.TemporaryDirectory(prefix="court-monitor-build-") as staging:
-        target = Path(staging) / "rust"
+        target = root / "nas/target"
         subprocess.run(["cargo", "build", "--release", "--locked", "--bin", "court-monitor-windows",
             "--target-dir", str(target)], cwd=root / "nas", check=True)
         version_file = Path(staging) / VERSION_FILE
