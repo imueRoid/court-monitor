@@ -1,71 +1,52 @@
 # 사건 일정 관리 · Windows PC
 
-Windows 10/11 x64용 독립 앱입니다. 설치 파일을 실행한 뒤 시작 메뉴에서 **사건 일정 관리 PC**를 엽니다. 설치 파일에 실행에 필요한 구성 요소가 모두 포함되어 있습니다. 개발자 서명은 없습니다. [최신 Windows 설치 파일 받기](https://github.com/imueRoid/court-monitor/releases/latest/download/CourtMonitorPC-Setup.exe)
+Windows 10/11 x64용 설치 파일입니다. **사건 일정 관리 PC**를 실행하면 기본 브라우저에서 PC 앱 화면이 열립니다. 업무 현황, 월간 달력, 사건 관리, 엑셀 가져오기와 자동 조회 설정을 NAS와 같은 화면에서 사용합니다. 법원 조회와 Google Calendar 전송은 이 PC에서 실행됩니다. [최신 Windows 설치 파일 받기](https://github.com/imueRoid/court-monitor/releases/latest/download/CourtMonitorPC-Setup.exe)
 
-## Windows 앱 업데이트
+## 설치와 업데이트
 
-현재 설치된 버전은 화면 상단의 프로그램 이름 옆에 표시됩니다. 앱을 시작할 때와 실행 중 6시간마다 새 버전을 확인합니다. **설정 → 업데이트 확인**을 눌러 바로 확인할 수도 있습니다. 새 버전 안내가 뜨면 **설치 파일 받기**를 눌러 해당 버전의 GitHub 릴리스를 엽니다.
+1. 기존 앱을 쓰고 있다면 알림 영역의 앱 아이콘을 우클릭하고 **완전히 종료**를 누릅니다.
+2. 설치 파일을 실행하고 시작 메뉴에서 **사건 일정 관리 PC**를 엽니다.
+3. 첫 웹 화면에서 관리자 비밀번호와 담당 변호사 이름을 설정합니다. 이후에는 기존 로그인 화면으로 접속합니다.
 
-`CourtMonitorPC-Setup.exe`를 받은 뒤 기존 앱을 완전히 종료하고 설치 파일을 실행하세요. 트레이에서 실행 중이라면 트레이 아이콘을 우클릭한 뒤 **완전히 종료**를 누릅니다. 기존 PC 데이터 폴더의 사건·예약·설정은 새 버전에서 이어서 사용합니다.
+이전 Windows 앱의 사건과 예약은 기존 데이터 폴더에서 이어서 사용합니다. 새 앱이 처음 기존 DB를 열기 전에 `cases-before-web.sqlite3`에 백업합니다. 같은 Windows 계정에서 연결했던 Google 캘린더와 인증정보도 이어서 사용합니다.
 
-NAS와 Windows 설치 파일은 같은 [GitHub 릴리스](https://github.com/imueRoid/court-monitor/releases/latest)에 게시됩니다.
+화면 상단의 버전 번호를 누르면 최근 변경 내역을 볼 수 있습니다. 새 버전 안내에 표시되는 **Windows 설치 파일 받기**에서 다음 설치 파일을 받을 수 있습니다. [GitHub 릴리스](https://github.com/imueRoid/court-monitor/releases/latest)
 
-## 실행 설정
+## 실행과 접속
 
-설정 탭에서 아래 항목을 선택한 뒤 **실행 설정 저장**을 누릅니다. 처음에는 두 항목 모두 꺼져 있습니다.
+Windows 시작 메뉴나 알림 영역의 **사건 관리 열기**에서 앱을 엽니다. 브라우저 탭을 닫아도 알림 영역의 앱이 자동 조회와 캘린더 갱신을 계속합니다. **Windows 로그인 시 실행**을 켜면 로그인할 때 시작하며, **완전히 종료**를 누르면 조회도 멈춥니다. PC가 꺼져 있거나 절전 상태일 때는 조회를 기다렸다가 실행이 재개되면 이어서 처리합니다.
 
-- **Windows에 로그인하면 자동 실행**: 현재 Windows 사용자에게만 적용합니다. PC 부팅 후 Windows에 로그인해야 실행됩니다.
-- **창을 닫아도 트레이에서 계속 실행**: X 버튼으로 창을 닫으면 시계 옆 트레이에 남아 자동 조회와 Google Calendar 갱신을 계속합니다. 트레이 아이콘을 더블클릭하거나 우클릭 → 사건 관리 열기로 창을 다시 엽니다. 완전히 종료하려면 트레이 우클릭 → 완전히 종료를 선택합니다.
+앱 주소는 `http://127.0.0.1:17861`이고 해당 PC에서만 열립니다. NAS와 Windows를 함께 사용한다면 각각 등록한 사건과 자동 조회 설정을 관리합니다. **사건 관리**의 가져오기와 내보내기로 등록 정보를 옮길 수 있습니다.
 
-두 항목을 모두 켜면 Windows 로그인 때 창을 띄우지 않고 트레이에서 시작합니다. 백그라운드 옵션을 끄면 X 버튼으로 완전히 종료됩니다. 프로그램은 절전 방지나 PC 자동 켜기를 수행하지 않습니다.
+## Google Calendar 연결
 
-## 사건 관리와 일정 확인
+### 공통 인증 서버 이용
 
-법원 이름을 입력해 선택하고 사건번호와 당사자명을 등록합니다. PC가 실행 중이면 대기 중인 사건을 순서대로 조회합니다. 사건 목록은 **차회 기일이 빠른 날짜·시간 순**이며, 기일이 없는 사건은 뒤에 표시됩니다.
+1. **설정 → Google Calendar 연결**에서 **공통 인증 서버 사용**을 선택합니다. 새 설치의 기본값입니다.
+2. **Google 계정 연결 → Google 승인 창 열기**를 누릅니다.
+3. Google 계정을 선택하고 사건 전용 캘린더 권한을 승인합니다. 원래 화면에 **연결됨**이 표시되면 완료입니다.
 
-당사자·사건번호·법원·저장된 판결 내용으로 검색하고 10/20/50건씩 볼 수 있습니다. 사건을 누르면 주문·선고일자·상소제기 여부·상소사건번호·확정 여부를 아래에 표시합니다. 왼쪽 선택 칸으로 여러 페이지의 사건을 선택해 일괄 삭제·수동 조회·중지/재개할 수 있습니다. 삭제는 PC의 사건·예약만 제거하며 Google Calendar에 이미 등록된 일정은 유지됩니다.
+공통 인증은 활성화된 공통 인증 서버를 통해 승인과 토큰 갱신을 처리합니다. 사건 일정은 PC에서 Google Calendar로 직접 전송합니다.
 
-활성 사건은 한국시간 09시·11시·14시·17시에 순서대로 확인합니다. 기일 이후와 선고일에는 설정에 따라 추가로 조회합니다. 주문이 확인되면 전용 캘린더의 선고 일정 설명을 갱신하며, 법원에서 확정일이 확인되면 자동 조회를 종료합니다. 통신 실패는 대기열에 남겨 재시도합니다.
+### 내 Google Cloud 프로젝트로 연결
 
-PC 종료·절전 중에는 조회하지 못합니다. DB에 예약과 처리 상태가 저장되므로 재실행·절전 복귀 뒤 기한이 지난 작업부터 이어서 처리합니다. 갑자기 종료된 진행 작업은 기존 잠금이 끝난 뒤(사건 조회 최대 10분, 캘린더 전송 최대 3분) 다시 시도합니다. 법원 사이트의 반영 지연과 접속 제한에 따라 확인 시점은 달라집니다.
+1. Google Calendar API를 사용 설정하고 Google 인증 플랫폼에서 **웹 애플리케이션** OAuth 클라이언트를 만듭니다.
+2. 승인된 리디렉션 URI에 `http://127.0.0.1:17861/oauth/google/callback`을 추가하고 JSON을 내려받습니다.
+3. Windows 앱 설정에서 **내 Google Cloud 프로젝트 사용**을 선택하고 **OAuth JSON 등록**에서 파일을 선택합니다.
+4. **Google 계정 연결**을 눌러 승인합니다. 테스트 중인 프로젝트라면 실제로 연결할 계정을 테스트 사용자로 추가합니다. [Google Cloud Console](https://console.cloud.google.com/)
 
-## Google Calendar 처음 연결하기
+## 데이터와 보안
 
-각 PC가 Google 계정에 직접 연결합니다. 공통 인증 서버나 고정 주소가 필요하지 않습니다. 기존 NAS용 **웹 애플리케이션** OAuth JSON 대신 **데스크톱 앱** 유형의 JSON을 사용합니다. 같은 Google Cloud 프로젝트 안에 데스크톱 클라이언트를 추가해도 됩니다.
+사건과 설정은 `%LOCALAPPDATA%\CourtMonitorPC\cases.sqlite3`에 저장합니다. Google 인증정보는 Windows DPAPI로 현재 Windows 사용자에게 묶어 암호화합니다. 다른 PC나 Windows 계정으로 DB를 옮기면 Google 계정을 다시 연결해야 합니다. 백업할 때는 알림 영역에서 앱을 완전히 종료한 뒤 데이터 폴더를 복사합니다.
 
-1. 기본 브라우저에서 [Google Cloud Console](https://console.cloud.google.com/)에 로그인합니다.
-2. 상단 프로젝트 선택에서 기존 프로젝트를 선택하거나 새 프로젝트를 만듭니다.
-3. **API 및 서비스 → 라이브러리**에서 `Google Calendar API`를 찾아 **사용**을 누릅니다.
-4. **Google 인증 플랫폼 → 브랜딩**에서 앱 이름·사용자 지원 이메일·개발자 연락처를 입력합니다. 조직 계정이 아니라면 대상은 일반적으로 외부(External)입니다.
-5. **대상(Audience)**이 테스트 중이면 **테스트 사용자 → 사용자 추가**에 실제로 캘린더를 연결할 Google 이메일을 추가하고 저장합니다. 이 단계를 빠뜨리면 개발자가 승인한 테스터만 접근할 수 있다는 오류가 납니다.
-6. **클라이언트(Clients) → 클라이언트 만들기**에서 애플리케이션 유형을 **데스크톱 앱(Desktop app)**으로 선택합니다. 이름은 예를 들어 `Court Monitor PC`로 정하고 생성합니다. 리디렉션 URI나 NAS 도메인을 직접 등록하지 않습니다.
-7. 생성한 클라이언트의 **JSON 다운로드**로 파일을 저장합니다.
-8. PC 프로그램의 **설정 → 데스크톱 OAuth JSON 등록**에서 다운로드한 JSON을 선택합니다. 서비스 계정 JSON이나 웹 클라이언트 JSON은 사용할 수 없습니다.
-9. **Google 계정 연결**을 누르면 기본 브라우저에서 Google 로그인 창이 열립니다. 본인 계정을 선택하고 앱이 생성하는 캘린더에 대한 권한을 승인합니다. 기본 3분 안에 완료합니다.
-10. 인증 완료 페이지가 나타나면 프로그램으로 돌아옵니다. 잠깐 사용한 `127.0.0.1` 인증 수신 창구는 자동으로 닫힙니다. 상시 웹 서버나 외부에 공개하는 포트는 없습니다.
-11. 프로그램에 **연결됨 · 사건 관리**가 표시되면 완료입니다. 이 PC가 사용할 사건 전용 캘린더가 자동 생성됩니다. 실패한 경우 **캘린더 준비 재시도**를 누르거나 Google 계정 연결을 다시 진행합니다.
+## 빌드
 
-External + Testing 상태에서는 갱신 토큰이 7일 후 만료될 수 있습니다. 장기 운영 시 Google Cloud의 프로덕션 게시·필요한 검증 절차를 확인하거나, 만료 후 PC 설정에서 다시 연결하세요. 실제 Google 승인과 동의 화면의 문구는 Google 계정·프로젝트 설정에 따라 달라집니다.
-
-NAS와 PC에 같은 사건을 등록하고 둘 다 자동 조회하면 각각 일정이 생길 수 있습니다. 한 사건을 어느 장치에서 관리할지 정하고, 이전 관리 장치에서는 자동 조회를 중지하세요. PC 앱은 NAS의 OAuth 인증정보를 가져오지 않습니다.
-
-## 데이터와 이전
-
-사건과 설정은 `%LOCALAPPDATA%\CourtMonitorPC\cases.sqlite3`에 저장합니다. Google 클라이언트·토큰은 Windows DPAPI로 암호화합니다. 별도 암호화 키 파일을 배포하거나 서버에 인증정보를 보내지 않습니다. 암호화는 Google 인증정보에 적용되며 사건 DB 전체 암호화 기능은 아닙니다.
-
-NAS 웹 화면의 **사건 목록 내보내기**로 받은 JSON 또는 기존 PC 조회 이력 JSON을 PC 앱의 **가져오기**에서 불러올 수 있습니다. 사건 등록 정보를 가져오며 최신 사건 내용은 PC에서 다시 조회합니다. Google 연결은 PC에서 새로 진행합니다.
-
-파일 백업 전에는 트레이 메뉴에서 앱을 완전히 종료한 뒤 데이터 폴더를 복사하세요. 다른 PC·Windows 계정으로 사건 DB를 옮긴 경우 Windows 암호화 특성상 Google 계정은 다시 연결해야 합니다. 삭제한 사건은 자동 복원하지 않습니다.
-
-프로그램 삭제는 Windows의 설치된 앱에서 할 수 있습니다. 자동 실행 항목은 제거하지만 사건 DB는 실수로 사라지지 않도록 사용자 데이터 폴더에 보존합니다.
-
-## 소스로 실행·빌드
+Rust MSVC 도구 체인과 Visual C++ Build Tools, Python 3.12, Inno Setup을 사용합니다.
 
 ```powershell
 python -m pip install -r requirements-desktop.txt
-python desktop_monitor.py
-python -m unittest discover -s tests -p 'test_desktop*.py' -v
+cargo test --locked --manifest-path nas/Cargo.toml --bin court-monitor-windows
 python build_windows.py --version 1.0.0
 ```
 
-`build_windows.py`는 OCR 모델을 포함한 `dist/CourtMonitorPC/CourtMonitorPC.exe`를 만듭니다. [Inno Setup](https://jrsoftware.org/isinfo.php)의 `ISCC.exe /DAppVersion=1.0.0 installer/windows.iss`를 실행하면 `dist/CourtMonitorPC-Setup.exe`가 생성됩니다. 두 명령에 같은 버전 번호를 사용합니다.
+`dist/CourtMonitorPC/CourtMonitorPC.exe`가 생성됩니다. `ISCC.exe /DAppVersion=1.0.0 installer/windows.iss`를 실행하면 `dist/CourtMonitorPC-Setup.exe`를 만듭니다. 두 명령에 같은 버전 번호를 사용합니다. [Inno Setup](https://jrsoftware.org/isinfo.php)

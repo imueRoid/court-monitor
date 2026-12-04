@@ -1385,7 +1385,7 @@ mod tests {
         ));
         let current = input("가상지법", "2025가단10", "박가상", Some(""));
         store.refresh(id)?;
-        let stale = store.claim_case(at, &settings)?.unwrap();
+        let stale = store.claim_case(now().max(at), &settings)?.unwrap();
         assert!(matches!(store.edit_case(id, &current)?, EditCase::Updated));
         assert!(matches!(
             store.edit_case(id, &current)?,
@@ -1648,7 +1648,7 @@ mod tests {
         };
         store.complete(&lookup, transfer.clone(), at, &settings)?;
         store.refresh(parent)?;
-        let next = store.claim_case(at, &settings)?.unwrap();
+        let next = store.claim_case(now().max(at), &settings)?.unwrap();
         assert_eq!(&next.id, parent);
         store.complete(&next, transfer, at, &settings)?;
         let lookup = store.claim_case(at, &settings)?.unwrap();
@@ -1679,7 +1679,7 @@ mod tests {
         );
         assert_eq!(store.events(&id)?.len(), 1);
         store.refresh(&id)?;
-        let lookup = store.claim_case(at, &settings)?.unwrap();
+        let lookup = store.claim_case(now().max(at), &settings)?.unwrap();
         let second_transfer = Observation {
             summary: [
                 ("판결 주문".into(), "항고 기각".into()),
@@ -1821,7 +1821,7 @@ mod tests {
         assert_eq!(stopped()?["cases"][0]["state"], "other_counsel");
         assert_eq!(stopped()?["cases"][0]["higher_case_origin"], "");
         assert!(store.refresh(id)?);
-        let job = store.claim_case(at + 1.0, &settings)?.unwrap();
+        let job = store.claim_case(now().max(at + 1.0), &settings)?.unwrap();
         let updates = Observation {
             progress: Some(vec![
                 crate::domain::Progress {
@@ -1852,7 +1852,7 @@ mod tests {
         assert_eq!(row["observed"]["manual_progress_updates"], json!([0]));
         assert!(store.events(id)?.is_empty());
         assert!(store.refresh(id)?);
-        let job = store.claim_case(at + 2.0, &settings)?.unwrap();
+        let job = store.claim_case(now().max(at + 2.0), &settings)?.unwrap();
         store.fail_case(&job, "가상 조회 실패", at + 2.0, &settings)?;
         assert_eq!(stopped()?["cases"][0]["last_error"], "가상 조회 실패");
         assert!(store.claim_case(at + 86400.0, &settings)?.is_none());

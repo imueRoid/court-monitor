@@ -3,6 +3,7 @@
   const message = document.getElementById("update-message");
   const apply = document.getElementById("apply-update");
   const guide = document.getElementById("image-update-guide");
+  const installer = document.getElementById("windows-update-installer");
   let latest;
   let updating = false;
   let checking = false;
@@ -20,12 +21,15 @@
         message.textContent = `버전 ${latest} 시작에 실패해 이전 버전으로 돌아갔습니다. 다시 시도할 수 있습니다.`;
       } else if (update.status === "image_required") {
         message.textContent = `Docker 이미지 업데이트 필요 · 새 버전 ${latest}을 사용하려면 기존 프로젝트에서 이미지를 갱신한 뒤 같은 데이터 볼륨으로 컨테이너를 재생성하세요.`;
+      } else if (update.status === "installer_required") {
+        message.textContent = `새 Windows 버전 ${latest}을 설치할 수 있습니다.`;
       }
       const imageRequired = update.status === "image_required";
       guide.hidden = !imageRequired;
+      installer.hidden = update.status !== "installer_required";
       apply.hidden = !["available", "failed"].includes(update.status);
       banner.classList.toggle("warn", imageRequired);
-      banner.hidden = apply.hidden && guide.hidden;
+      banner.hidden = apply.hidden && guide.hidden && installer.hidden;
     } finally {
       checking = false;
     }

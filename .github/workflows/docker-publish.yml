@@ -185,6 +185,9 @@ jobs:
         run: python -m pip install -r requirements-desktop.txt
       - name: Test the native Windows app
         run: python -m unittest discover -s tests -p 'test_desktop*.py' -v
+      - name: Test the shared server on Windows
+        working-directory: nas
+        run: cargo test --release --locked --bin court-monitor-windows
       - name: Build the Windows executable
         run: python build_windows.py --version "$env:APP_VERSION"
       - name: Build the Windows installer
@@ -210,7 +213,7 @@ jobs:
           $result = Get-Content $report -Raw | ConvertFrom-Json
           $result | ConvertTo-Json
           if ($app.ExitCode -ne 0 -or -not $result.ok -or $result.version -ne $env:APP_VERSION -or
-              -not $result.sqlite -or -not $result.windows_encryption -or $result.ocr_digits -ne 6) {
+              -not $result.sqlite -or -not $result.windows_encryption -or -not $result.web_workflow -or $result.ocr_digits -ne 6) {
             throw "Installed Windows app did not pass its self-test"
           }
       - uses: actions/upload-artifact@v4

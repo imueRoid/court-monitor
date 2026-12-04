@@ -4,10 +4,13 @@ use crate::{
     config::Settings,
     diagnostics::{error_kind, Journal, Source},
     google::Google,
-    releases::{version, Release, Updates},
     store::Store,
-    supervise::Listen,
     worker,
+};
+#[cfg(not(windows))]
+use crate::{
+    releases::{version, Release, Updates},
+    supervise::Listen,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -18,21 +21,32 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Value};
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::{
     env,
+    future::Future,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::{
     net::TcpListener,
-    signal::unix::{signal, SignalKind},
     sync::{watch, Mutex},
     time::timeout,
 };
+
+#[cfg(windows)]
+type UpdateRelease = String;
+#[cfg(not(windows))]
+type UpdateRelease = Release;
 
 pub struct App {
     pub settings: Arc<Settings>,
@@ -42,11 +56,15 @@ pub struct App {
     pub journal: Journal,
     pub build: Value,
     database_health: watch::Receiver<(Instant, bool)>,
+    #[cfg(not(windows))]
     updates: Updates,
     installed: String,
-    release_cache: Mutex<Option<(Instant, Option<Release>)>>,
+    release_cache: Mutex<Option<(Instant, Option<UpdateRelease>)>>,
+    #[cfg(not(windows))]
     staging: Mutex<()>,
+    #[cfg(not(windows))]
     restart: watch::Sender<bool>,
+    #[cfg(not(windows))]
     accepted: PathBuf,
 }
 
@@ -140,6 +158,7 @@ struct Status<'a> {
     status: &'static str,
 }
 
+#[cfg(not(windows))]
 async fn check(State(app): State<Arc<App>>) -> Response {
     let (latest, status) = if !app.updates.enabled(&app.installed) {
         (None, "disabled")
@@ -191,11 +210,51 @@ async fn check(State(app): State<Arc<App>>) -> Response {
     )
 }
 
+#[cfg(windows)]
+async fn check(State(app): State<Arc<App>>) -> Response {
+    let status = if env::var("COURT_AUTO_UPDATE").as_deref() == Ok("false") {
+        ("disabled", None)
+    } else {
+        let mut cache = app.release_cache.lock().await;
+        if cache
+            .as_ref()
+            .is_none_or(|(checked, _)| checked.elapsed() >= Duration::from_secs(300))
+        {
+            *cache = Some((
+                Instant::now(),
+                crate::windows_update::latest(&app.installed)
+                    .await
+                    .ok()
+                    .flatten(),
+            ));
+        }
+        let latest = cache.as_ref().and_then(|(_, latest)| latest.clone());
+        (
+            if latest.is_some() {
+                "installer_required"
+            } else {
+                "current"
+            },
+            latest,
+        )
+    };
+    private(
+        Json(Status {
+            current: &app.installed,
+            latest: status.1,
+            status: status.0,
+        })
+        .into_response(),
+    )
+}
+
+#[cfg(not(windows))]
 #[derive(Deserialize)]
 struct Apply {
     version: String,
 }
 
+#[cfg(not(windows))]
 async fn apply(State(app): State<Arc<App>>, Json(payload): Json<Apply>) -> Response {
     let Ok(_guard) = app.staging.try_lock() else {
         return error(StatusCode::CONFLICT, "업데이트를 이미 준비하고 있습니다.");
@@ -261,10 +320,23 @@ async fn apply(State(app): State<Arc<App>>, Json(payload): Json<Apply>) -> Respo
     )
 }
 
+#[cfg(not(windows))]
 pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<bool> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = TcpListener::bind((listen.host.as_str(), listen.port)).await?;
+    run_listener(directory, listener, journal, async move {
+        tokio::select! { _=term.recv()=>{}, _=interrupt.recv()=>{} }
+    })
+    .await
+}
+
+pub async fn run_listener(
+    directory: &Path,
+    listener: TcpListener,
+    journal: &Journal,
+    stop: impl Future<Output = ()>,
+) -> Result<bool> {
     let (restart, mut requested) = watch::channel(false);
     let installed = env::var("COURT_MONITOR_VERSION").unwrap_or_else(|_| "development".into());
     let settings = Arc::new(Settings::from_env()?);
@@ -283,6 +355,12 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
     tokio::fs::metadata("server/static/index.html")
         .await
         .context("application assets missing")?;
+    let mut build = json!({"version":installed,
+        "revision":env::var("COURT_MONITOR_REVISION").unwrap_or_else(|_|"unknown".into()),
+        "created":env::var("COURT_MONITOR_CREATED").unwrap_or_default()});
+    if cfg!(windows) {
+        build["platform"] = json!("windows");
+    }
     let app = Arc::new(App {
         store: store.clone(),
         settings: settings.clone(),
@@ -290,18 +368,26 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
         google: google.clone(),
         journal: journal.clone(),
         database_health: last_database_check,
-        build: json!({"version":installed,
-           "revision":env::var("COURT_MONITOR_REVISION").unwrap_or_else(|_|"unknown".into()),
-           "created":env::var("COURT_MONITOR_CREATED").unwrap_or_default()}),
+        build,
+        #[cfg(not(windows))]
         updates: Updates::from_env()?,
         installed,
         release_cache: Mutex::new(None),
+        #[cfg(not(windows))]
         staging: Mutex::new(()),
+        #[cfg(not(windows))]
         restart,
+        #[cfg(not(windows))]
         accepted: directory.join("accepted"),
     });
+    #[cfg(windows)]
+    let _restart = restart;
+    #[cfg(windows)]
+    let updates = get(check);
+    #[cfg(not(windows))]
+    let updates = get(check).post(apply);
     let protected = api::protected()
-        .route("/api/update", get(check).post(apply))
+        .route("/api/update", updates)
         .route_layer(middleware::from_fn_with_state(app.clone(), api::authorize));
     let router = Router::new()
         .route("/static/{file}", get(static_file))
@@ -310,6 +396,25 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
         .with_state(app)
         .layer(DefaultBodyLimit::max(2_000_000))
         .layer(middleware::from_fn(api::security));
+    #[cfg(windows)]
+    let router = {
+        let authority = HeaderValue::from_str(&listener.local_addr()?.to_string())?;
+        router.layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: middleware::Next| {
+                let authority = authority.clone();
+                async move {
+                    if request.headers().get(header::HOST) == Some(&authority) {
+                        next.run(request).await
+                    } else {
+                        error(
+                            StatusCode::BAD_REQUEST,
+                            "Windows 앱의 로컬 주소로 접속하세요.",
+                        )
+                    }
+                }
+            },
+        ))
+    };
     let (shutdown, mut stop_server) = watch::channel(false);
     let mut server = tokio::spawn(async move {
         axum::serve(
@@ -338,8 +443,7 @@ pub async fn run(directory: &Path, listen: Listen, journal: &Journal) -> Result<
         ),
         result=&mut court=>unexpected_exit(result.map_err(Into::into), "Court worker", journal),
         result=&mut calendar=>unexpected_exit(result.map_err(Into::into), "Calendar worker", journal),
-        _=term.recv()=>Ok(()),
-        _=interrupt.recv()=>Ok(()),
+        _=stop=>Ok(()),
         _=requested.changed()=>{restart=*requested.borrow(); Ok(())},
     };
     database.abort();

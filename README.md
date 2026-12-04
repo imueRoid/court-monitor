@@ -12,7 +12,7 @@
 | --- | --- |
 | **Synology NAS** | Intel/AMD x86_64 NAS의 Container Manager에서 [시놀로지용 Compose 파일](https://raw.githubusercontent.com/imueRoid/court-monitor/main/compose.synology.yaml)을 프로젝트로 실행합니다. [시놀로지 설치 순서](server/SYNOLOGY.md#설치-순서) |
 | **일반 Linux Docker 서버** | 저장소의 `compose.yaml`로 소스에서 빌드합니다. 기본 포트는 8080입니다. [Linux Docker 서버 안내](server/README.md) |
-| **Windows PC** | Windows 10/11 x64용 독립 앱입니다. 자동 시작, 트레이 실행, 업데이트 알림을 지원합니다. [Windows 설치 및 빌드 안내](WINDOWS-PC.md) |
+| **Windows PC** | Windows 10/11 x64에서 NAS와 같은 화면을 기본 브라우저로 엽니다. 이 PC에서 조회하며 공통 Google 인증 또는 직접 연결을 지원합니다. [Windows 설치 및 빌드 안내](WINDOWS-PC.md) |
 
 Synology에서는 컨테이너가 시작되면 `http://NAS-IP:7708`에 접속해 관리자 비밀번호를 정합니다. 이후 같은 주소를 열어 사건을 등록하거나 기존 Windows 조회 이력 JSON을 가져올 수 있습니다.
 

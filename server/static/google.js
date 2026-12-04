@@ -72,7 +72,12 @@ $("google-callback").value = location.origin + "/oauth/google/callback";
 if (location.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
   $("google-address-hint").textContent = "직접 인증에는 HTTPS 주소 또는 localhost SSH 터널이 필요합니다.";
 }
-window.addEventListener("court-ready", event => renderGoogle(event.detail, state.config.calendar_configured));
+window.addEventListener("court-ready", event => {
+  if (state.config.build?.platform === "windows") {
+    $("google-connection-guide").href = "https://github.com/imueRoid/court-monitor/blob/main/WINDOWS-PC.md#google-calendar-%EC%97%B0%EA%B2%B0";
+  }
+  renderGoogle(event.detail, state.config.calendar_configured);
+});
 $("google-mode").addEventListener("change", () => {
   googleMode = $("google-mode").value;
   endSharedWait();
@@ -152,7 +157,7 @@ $("google-disconnect").addEventListener("click", async () => {
   try {
     renderGoogle(await api("/google/disconnect", {}));
     await reload();
-    $("google-message").textContent = "이 NAS의 저장된 연결 권한을 삭제했습니다. Google 계정의 타사 앱 연결에서도 권한을 취소할 수 있습니다. 기존 캘린더와 일정은 보존됩니다.";
+    $("google-message").textContent = "이 앱에 저장된 연결 권한을 삭제했습니다. Google 계정의 타사 앱 연결에서도 권한을 취소할 수 있습니다. 기존 캘린더와 일정은 보존됩니다.";
   } catch (error) {
     $("google-message").textContent = error.message;
   }

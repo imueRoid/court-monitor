@@ -2,6 +2,20 @@ use anyhow::{ensure, Context, Result};
 use chrono_tz::Tz;
 use std::{env, fs, path::PathBuf};
 
+pub fn build_version(value: &str) -> Option<[u64; 3]> {
+    let mut sections = value.split('.');
+    let parse = |s: &str| {
+        let value = s.parse::<u64>().ok()?;
+        (value.to_string() == s).then_some(value)
+    };
+    let numbers = [
+        parse(sections.next()?)?,
+        parse(sections.next()?)?,
+        parse(sections.next()?)?,
+    ];
+    sections.next().is_none().then_some(numbers)
+}
+
 pub struct Settings {
     pub database: PathBuf,
     pub password: String,
@@ -31,7 +45,9 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
 }
 
 pub fn database_path() -> std::io::Result<PathBuf> {
-    std::path::absolute(env::var_os("DATABASE_PATH").unwrap_or_else(|| "/data/cases.sqlite3".into()))
+    std::path::absolute(
+        env::var_os("DATABASE_PATH").unwrap_or_else(|| "/data/cases.sqlite3".into()),
+    )
 }
 
 impl Settings {
