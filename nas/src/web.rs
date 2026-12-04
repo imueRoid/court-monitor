@@ -21,13 +21,17 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Value};
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::{
     env,
     future::Future,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };

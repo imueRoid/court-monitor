@@ -1,3 +1,4 @@
+use crate::config::build_version;
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::time::Duration;
@@ -11,22 +12,8 @@ struct Release {
     installer: String,
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
-    let mut pieces = value.split('.');
-    let parse = |part: &str| {
-        let number: u32 = part.parse().ok()?;
-        (number.to_string() == part && number <= 99_999).then_some(number)
-    };
-    let parts = [
-        parse(pieces.next()?)?,
-        parse(pieces.next()?)?,
-        parse(pieces.next()?)?,
-    ];
-    pieces.next().is_none().then_some(parts)
-}
-
 pub async fn latest(installed: &str) -> Result<Option<String>> {
-    let Some(current) = version(installed) else {
+    let Some(current) = build_version(installed) else {
         return Ok(None);
     };
     let client = reqwest::Client::builder()
@@ -43,6 +30,6 @@ pub async fn latest(installed: &str) -> Result<Option<String>> {
     }
     let release: Release = serde_json::from_slice(&body)?;
     Ok((release.installer == "CourtMonitorPC-Setup.exe"
-        && version(&release.version).is_some_and(|latest| latest > current))
+        && build_version(&release.version).is_some_and(|latest| latest > current))
     .then_some(release.version))
 }

@@ -1,5 +1,6 @@
 """Build the native Windows app; compile installer/windows.iss with Inno Setup next."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +10,21 @@ import onnxruntime
 import PyInstaller.__main__
 from PIL import Image
 from desktop_updates import VERSION_FILE, installed_version, version_parts
+
+
+def visual_cpp_runtime():
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    install = subprocess.check_output([str(vswhere), "-latest", "-products", "*",
+        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property",
+        "installationPath"], text=True).strip()
+    redist = Path(install) / "VC/Redist/MSVC"
+    for version in sorted(redist.glob("[0-9]*"), key=lambda p: tuple(map(int, p.name.split("."))), reverse=True):
+        for folder in (version / "x64").glob("Microsoft.VC*.CRT"):
+            libraries = sorted(folder.glob("*.dll"))
+            if libraries:
+                return libraries
+    raise RuntimeError("The Visual C++ x64 redistributable files are missing from Build Tools.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -32,7 +48,7 @@ if __name__ == "__main__":
         version_file = Path(staging) / VERSION_FILE
         version_file.write_text(args.version + "\n", encoding="utf-8")
         backend = target / "release/court-monitor-windows.exe"
-        libraries = [runtime / "onnxruntime.dll", *runtime.glob("onnxruntime_providers*.dll")]
+        libraries = [runtime / "onnxruntime.dll", *runtime.glob("onnxruntime_providers*.dll"), *visual_cpp_runtime()]
         PyInstaller.__main__.run([
             "--noconfirm", "--onedir", "--windowed", "--name", "CourtMonitorPC", "--distpath", staging,
             "--icon", str(icon), "--copy-metadata", "ddddocr", "--copy-metadata", "google-auth-oauthlib",

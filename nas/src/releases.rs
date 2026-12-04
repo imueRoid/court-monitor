@@ -1,3 +1,4 @@
+pub use crate::config::build_version as version;
 use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{redirect, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -17,20 +18,6 @@ const PACKAGE: &str = "court-monitor-app-linux-amd64.zip";
 const ARCHIVE_LIMIT: usize = 24 * 1024 * 1024;
 const EXTRACT_LIMIT: u64 = 64 * 1024 * 1024;
 pub const EXECUTABLE: &str = "court-monitor-nas";
-
-pub fn version(value: &str) -> Option<[u64; 3]> {
-    let mut sections = value.split('.');
-    let parse = |s: &str| {
-        let value = s.parse::<u64>().ok()?;
-        (value.to_string() == s).then_some(value)
-    };
-    let numbers = [
-        parse(sections.next()?)?,
-        parse(sections.next()?)?,
-        parse(sections.next()?)?,
-    ];
-    sections.next().is_none().then_some(numbers)
-}
 
 fn hash(value: &str, digits: usize) -> bool {
     value.len() == digits

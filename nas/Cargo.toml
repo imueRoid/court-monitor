@@ -2,6 +2,7 @@
 name = "court-monitor-nas"
 version = "0.1.0"
 edition = "2021"
+default-run = "court-monitor-nas"
 
 [[bin]]
 name = "court-monitor-nas"

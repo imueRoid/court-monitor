@@ -1,9 +1,9 @@
 use crate::{
     auth::{token, Login},
+    config::build_version,
     court,
     diagnostics::{console, error_kind},
     google::{SharedClaim, SharedRefresh, SharedStart, CALLBACK, SHARED_PREFIX},
-    releases,
     store::{
         read_ecourt_workbook, CaseInput, CaseScope, CaseSelector, ChangeFilter, EditCase,
         RefreshPolicy, Store, MAX_ECOURT_UPLOAD,
@@ -390,11 +390,11 @@ fn recent_release_notes(installed: Option<&str>) -> Vec<&'static ReleaseNote> {
     static HISTORY: LazyLock<Vec<ReleaseNote>> = LazyLock::new(|| {
         serde_json::from_str(include_str!("release-notes.json")).unwrap_or_default()
     });
-    let installed = installed.and_then(releases::version);
+    let installed = installed.and_then(build_version);
     HISTORY
         .iter()
         .filter(|entry| {
-            releases::version(&entry.version)
+            build_version(&entry.version)
                 .is_some_and(|version| installed.is_none_or(|installed| version <= installed))
         })
         .take(5)
