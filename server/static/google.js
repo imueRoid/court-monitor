@@ -152,7 +152,7 @@ $("google-disconnect").addEventListener("click", async () => {
   try {
     renderGoogle(await api("/google/disconnect", {}));
     await reload();
-    $("google-message").textContent = "이 NAS의 저장된 연결 권한을 삭제했습니다. Google 계정의 타사 앱 연결에서도 권한을 취소할 수 있습니다. 기존 캘린더와 일정은 보존됩니다.";
+    $("google-message").textContent = "이 앱에 저장된 연결 권한을 삭제했습니다. Google 계정의 타사 앱 연결에서도 권한을 취소할 수 있습니다. 기존 캘린더와 일정은 보존됩니다.";
   } catch (error) {
     $("google-message").textContent = error.message;
   }

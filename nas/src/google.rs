@@ -6,12 +6,15 @@ use crate::{
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, NaiveDateTime, Utc};
+#[cfg(not(windows))]
 use fernet::Fernet;
 use reqwest::{redirect, Client, Method, RequestBuilder, Response, StatusCode, Url};
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::{io::Write, os::unix::fs::OpenOptionsExt};
 use tokio::{sync::Mutex, task::block_in_place};
 
 pub const CALLBACK: &str = "/oauth/google/callback";
@@ -27,6 +30,7 @@ const SERVICE_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events";
 pub struct Google {
     store: Store,
     settings: Arc<Settings>,
+    #[cfg(not(windows))]
     vault: Fernet,
     client: Client,
     token_endpoint: String,
@@ -70,6 +74,28 @@ fn redirect_url(input: &str) -> Result<Url> {
 
 impl Google {
     pub fn new(store: Store, settings: Arc<Settings>) -> Result<Self> {
+        #[cfg(not(windows))]
+        let vault = Self::file_vault(&store)?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            store,
+            settings,
+            #[cfg(not(windows))]
+            vault,
+            client,
+            token_endpoint: TOKEN.to_owned(),
+            calendars_endpoint: CALENDARS.to_owned(),
+            gate: Mutex::new(()),
+            service_token: Mutex::new(None),
+            shared: shared::Shared::from_env()?,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn file_vault(store: &Store) -> Result<Fernet> {
         let path = store
             .path
             .parent()
@@ -96,25 +122,10 @@ impl Google {
             }
             Ok(fs::read_to_string(path)?)
         })?;
-        let vault =
-            Fernet::new(key.trim()).context("Google 인증정보 암호화 키를 읽지 못했습니다.")?;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(redirect::Policy::none())
-            .build()?;
-        Ok(Self {
-            store,
-            settings,
-            vault,
-            client,
-            token_endpoint: TOKEN.to_owned(),
-            calendars_endpoint: CALENDARS.to_owned(),
-            gate: Mutex::new(()),
-            service_token: Mutex::new(None),
-            shared: shared::Shared::from_env()?,
-        })
+        Fernet::new(key.trim()).context("Google 인증정보 암호화 키를 읽지 못했습니다.")
     }
 
+    #[cfg(not(windows))]
     fn decode(&self, value: &str) -> Result<Value> {
         let encrypted = value
             .strip_prefix("enc:v1:")
@@ -125,11 +136,22 @@ impl Google {
         Ok(serde_json::from_slice(&decoded)?)
     }
 
+    #[cfg(not(windows))]
     fn encrypt(&self, data: &Value) -> Result<String> {
         Ok(format!(
             "enc:v1:{}",
             self.vault.encrypt(&serde_json::to_vec(data)?)
         ))
+    }
+
+    #[cfg(windows)]
+    fn decode(&self, value: &str) -> Result<Value> {
+        crate::windows_secrets::decode(value)
+    }
+
+    #[cfg(windows)]
+    fn encrypt(&self, data: &Value) -> Result<String> {
+        crate::windows_secrets::encode(data)
     }
 
     fn secret(&self, db: &Connection, key: &str) -> Result<Value> {

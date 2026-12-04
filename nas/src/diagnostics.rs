@@ -1,10 +1,11 @@
 use crate::config::database_path;
 use chrono::{SecondsFormat, Utc};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fmt::Display,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{mpsc, OnceLock},
     thread,
@@ -116,12 +117,11 @@ fn append(directory: &Path, source: Source, line: &str) -> io::Result<()> {
     if length + line.len() as u64 > FILE_LIMIT {
         fs::rename(&current, path(directory, source, true))?;
     }
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(current)?
-        .write_all(line.as_bytes())
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(current)?.write_all(line.as_bytes())
 }
 
 fn read(path: &Path) -> io::Result<String> {

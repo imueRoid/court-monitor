@@ -20,6 +20,8 @@ pub async fn recognize_in_worker(image: Vec<u8>) -> Result<String> {
     })
     .await??;
     let mut worker = Command::new(env::current_exe()?);
+    #[cfg(windows)]
+    worker.creation_flags(0x08000000); // CREATE_NO_WINDOW
     worker
         .arg("--ocr-worker")
         .arg(input.path())
