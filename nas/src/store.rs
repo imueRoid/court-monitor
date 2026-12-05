@@ -1381,13 +1381,13 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
         let settings = Settings::from_env()?;
-        let at = now() + 1.0;
         let ids = store.import(&[CaseInput {
             court: "가상지법".into(),
             case_number: "2026가단1".into(),
             party: "등록당사자".into(),
             representative: None,
         }])?;
+        let at = now();
         let parent = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(parent.id, ids[0]);
         let related = Observation {
@@ -1443,7 +1443,6 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
         let settings = Settings::from_env()?;
-        let at = now() + 1.0;
         let input =
             |court: &str, number: &str, party: &str, representative: Option<&str>| CaseInput {
                 court: court.into(),
@@ -1464,6 +1463,7 @@ mod tests {
             )?;
             Ok(())
         })?;
+        let at = now();
         let start = store.claim_case(at, &settings)?.unwrap();
         let observation = Observation {
             hearings: vec![Hearing {
@@ -1485,16 +1485,18 @@ mod tests {
         ));
         let current = input("가상지법", "2025가단10", "박가상", Some(""));
         store.refresh(id)?;
-        let stale = store.claim_case(now().max(at), &settings)?.unwrap();
+        let at = now();
+        let stale = store.claim_case(at, &settings)?.unwrap();
         assert!(matches!(store.edit_case(id, &current)?, EditCase::Updated));
         assert!(matches!(
             store.edit_case(id, &current)?,
             EditCase::Unchanged
         ));
+        let at = now();
         store.complete(&stale, observation.clone(), at, &settings)?;
         assert!(store.events(id)?.is_empty());
         assert!(store.claim_event(at)?.is_none());
-        let job = store.claim_case(now().max(at), &settings)?.unwrap();
+        let job = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(job.party, "박가상");
         assert_eq!(job.lawyer_name, "");
         store.complete(&job, observation.clone(), at, &settings)?;
@@ -1522,6 +1524,7 @@ mod tests {
                 .len(),
             1
         );
+        let at = now();
         let job = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(job.court, "다른법원");
         assert_eq!(job.number, "2025나20");
