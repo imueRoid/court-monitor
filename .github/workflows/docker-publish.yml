@@ -200,16 +200,27 @@ jobs:
           & $compiler "/DAppVersion=$env:APP_VERSION" installer/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install and test the packaged Windows app
+        timeout-minutes: 7
         run: |
           $appDir = Join-Path $env:RUNNER_TEMP "CourtMonitorPC-release-check"
           $report = Join-Path $env:RUNNER_TEMP "court-monitor-pc-report.json"
           $setup = Start-Process -FilePath "dist/CourtMonitorPC-Setup.exe" -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", ('/DIR="{0}"' -f $appDir)
-          ) -Wait -PassThru
+          ) -PassThru
+          if (-not $setup.WaitForExit(120000)) {
+            Stop-Process -Id $setup.Id -Force
+            throw "Windows installer did not exit within two minutes"
+          }
           if ($setup.ExitCode -ne 0) { throw "Installer exited with code $($setup.ExitCode)" }
           $app = Start-Process -FilePath "$appDir/CourtMonitorPC.exe" -ArgumentList @(
             "--self-test", ('--report "{0}"' -f $report)
-          ) -Wait -PassThru
+          ) -PassThru
+          if (-not $app.WaitForExit(150000)) {
+            $trace = [System.IO.Path]::ChangeExtension($report, ".trace")
+            if (Test-Path $trace) { Get-Content $trace }
+            Stop-Process -Id $app.Id -Force
+            throw "Installed Windows self-test did not exit within 150 seconds"
+          }
           $result = Get-Content $report -Raw | ConvertFrom-Json
           $result | ConvertTo-Json
           if ($app.ExitCode -ne 0 -or -not $result.ok -or $result.version -ne $env:APP_VERSION -or

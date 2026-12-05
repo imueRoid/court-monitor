@@ -201,9 +201,18 @@ def run_tray(address, startup, process, *, first):
 
 
 def self_test(report):
+    report = Path(report)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    trace = report.with_suffix(".trace")
+
+    def progress(message):
+        with trace.open("a", encoding="utf-8") as log:
+            print(message, file=log)
+
     try:
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
+            progress("Open the existing database and credentials")
             store = Store(folder / "cases.sqlite3")
             case_id = store.add_case("가상법원", "2026가단1", "가상당사자")
             store.set_active(case_id, False)
@@ -213,6 +222,7 @@ def self_test(report):
             store.set_meta("google_calendar", {"id": "fixture-calendar", "summary": "가상 캘린더"})
             backup_legacy_database(folder)
             assert (folder / "cases-before-web.sqlite3").is_file()
+            progress("Start the installed backend")
             with backend(folder, 0, testing=True) as (address, _):
                 headers = {"Origin": address}
                 with get_local(address, "/api/setup", headers=headers,
@@ -238,6 +248,7 @@ def self_test(report):
                 assert parse_qs(google.query)["redirect_uri"] == [callback]
                 with get_local(address, "/api/update", headers=headers) as response:
                     assert json.load(response)["status"] == "disabled"
+            progress("Try app-only replacement and rollback")
             updates = AppUpdates(folder, INSTALLED)
             assert updates.runtime
             for version in ("99.0.1", "99.0.2"):
@@ -248,8 +259,10 @@ def self_test(report):
                 if version == "99.0.1":
                     shutil.copy2(ASSETS / EXE, root / EXE)
                 else:
-                    (root / EXE).write_bytes(b"MZ")
+                    # A valid Windows executable that exits without starting a server.
+                    shutil.copy2(Path(os.environ["WINDIR"]) / "System32/where.exe", root / EXE)
                 (updates.root / "pending").write_text(version, encoding="ascii")
+                progress(f"Start candidate {version}")
                 with start_release(folder, updates, 0, testing=True) as (address, _):
                     with get_local(address, "/health") as response:
                         assert json.load(response)["version"] == "99.0.1"
@@ -257,6 +270,7 @@ def self_test(report):
                         assert json.load(response)["cases"][0]["id"] == case_id
             assert (updates.root / "failed").read_text(encoding="ascii").strip() == "99.0.2"
             assert WindowsVault(store).get("google_tokens") == {"token": "legacy-fixture"}
+            progress("Check the packaged OCR runtime")
             image = Image.new("RGB", (180, 70), "white")
             font = ImageFont.truetype(str(Path(os.environ["WINDIR"]) / "Fonts" / "arial.ttf"), 42)
             ImageDraw.Draw(image).text((10, 8), "123456", fill="black", font=font)
@@ -273,13 +287,13 @@ def self_test(report):
                        "ocr_digits": len(digits), "web_workflow": True, "app_update_rollback": True}
     except Exception as exc:
         outcome = {"ok": False, "error": repr(exc)}
-    report = Path(report)
-    report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(outcome), encoding="utf-8")
     return 0 if outcome["ok"] else 1
 
 
 def main():
+    # Keep Windows system error dialogs from blocking startup and rollback.
+    ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
     parser = argparse.ArgumentParser()
     parser.add_argument("--startup", action="store_true")
     parser.add_argument("--self-test", action="store_true")
