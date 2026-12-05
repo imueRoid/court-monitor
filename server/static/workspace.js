@@ -199,7 +199,9 @@ function showCaseWorkspace(data) {
     item.append(entry.current ? node("strong", workspaceCaseLabel(entry.case)) : caseWorkspaceLink(entry.case));
     if (entry.current) item.append(node("span", "현재 사건", "badge"));
     const parents = entry.parents.map(id => chainNames.get(id)).filter(Boolean);
-    if (parents.length || entry.origin) item.append(node("p", "원심 " + (parents.join(" / ") || entry.origin), "hint"));
+    if (parents.length || entry.origin) {
+      item.append(node("p", (entry.mediation ? "원사건 " : "원심 ") + (parents.join(" / ") || entry.origin), "hint"));
+    }
     if (entry.order) item.append(node("p", entry.order, "workspace-record"));
     if (entry.finality) item.append(node("p", "확정 " + entry.finality));
     if (entry.next_hearing) item.append(node("p", "차회 " + hearingText(entry.next_hearing)));

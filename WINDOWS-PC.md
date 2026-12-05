@@ -10,7 +10,9 @@ Windows 10/11 x64용 설치 파일입니다. **사건 일정 관리 PC**를 실�
 
 이전 Windows 앱의 사건과 예약은 기존 데이터 폴더에서 이어서 사용합니다. 새 앱이 처음 기존 DB를 열기 전에 `cases-before-web.sqlite3`에 백업합니다. 같은 Windows 계정에서 연결했던 Google 캘린더와 인증정보도 이어서 사용합니다.
 
-화면 상단의 버전 번호를 누르면 최근 변경 내역을 볼 수 있습니다. 새 버전 안내에 표시되는 **Windows 설치 파일 받기**에서 다음 설치 파일을 받을 수 있습니다. [GitHub 릴리스](https://github.com/imueRoid/court-monitor/releases/latest)
+화면 상단의 버전 번호를 누르면 최근 변경 내역을 볼 수 있습니다. 이 기능을 처음 사용하는 기존 Windows 앱은 새 설치 파일을 한 번 실행해 업데이트를 지원하는 실행기를 설치합니다.
+
+이후 새 버전 안내에서 **업데이트 적용**을 누르면 앱이 서버 실행 파일과 화면 파일을 내려받아 검증하고 다시 시작합니다. 새 버전이 시작되지 않으면 기존 버전으로 복귀합니다. 사건 DB, 설정, Google Calendar 연결은 기존 데이터 폴더에서 유지됩니다. 실행기나 Windows 런타임이 바뀐 경우에는 안내에 표시되는 **Windows 설치 파일 받기**를 사용합니다. [GitHub 릴리스](https://github.com/imueRoid/court-monitor/releases/latest)
 
 ## 실행과 접속
 

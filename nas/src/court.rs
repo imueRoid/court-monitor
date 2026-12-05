@@ -343,6 +343,40 @@ fn higher_cases(
     found
 }
 
+pub fn mediation_number(value: &str) -> bool {
+    CASE.captures(value)
+        .is_some_and(|parts| matches!(&parts[2], "머" | "너" | "재머" | "재너"))
+}
+
+fn mediation_cases(
+    data: &Value,
+    progress: Option<&Value>,
+    current: &str,
+    kinds: &HashMap<String, String>,
+) -> BTreeSet<domain::CaseReference> {
+    if mediation_number(current) {
+        return BTreeSet::new();
+    }
+    std::iter::once(data)
+        .chain(progress)
+        .flat_map(|response| {
+            items(&response["dlt_reltCsLst"]).chain(items(&response["dlt_inscrtDtsLst"]))
+        })
+        .filter_map(|row| {
+            let candidate = ["userCsNo", "reltCsNo", "csNo"]
+                .into_iter()
+                .find_map(|key| number(&official_number(&row[key], kinds)).ok())?;
+            mediation_number(&candidate).then(|| domain::CaseReference {
+                court: plain(first(
+                    row,
+                    &["reltCsCortNm", "cortNm", "reltCsCortCd", "cortCd"],
+                )),
+                number: candidate,
+            })
+        })
+        .collect()
+}
+
 fn party_finality(data: &Value, party: &str) -> String {
     let party = qualified_name(&json!(party));
     if party.is_empty() {
@@ -680,6 +714,7 @@ fn snapshot(
         counsel,
         party_attorneys,
         higher_cases: higher_cases(data, progress, current, kinds),
+        mediation_cases: mediation_cases(data, progress, current, kinds),
         ..Default::default()
     };
     for basic in
@@ -1098,19 +1133,25 @@ impl Court {
                         tracked_party,
                         warnings,
                     );
-                    observed.higher_cases = std::mem::take(&mut observed.higher_cases)
-                        .into_iter()
-                        .filter_map(|mut link| {
-                            let target = CASE.captures(&link.number)?;
-                            self.tasks.get(&target[2])?;
-                            if !self.courts.contains_key(&link.court) {
-                                let (name, _) =
-                                    self.courts.iter().find(|(_, code)| **code == link.court)?;
-                                link.court.clone_from(name);
-                            }
-                            Some(link)
-                        })
-                        .collect();
+                    for links in [&mut observed.higher_cases, &mut observed.mediation_cases] {
+                        *links = std::mem::take(links)
+                            .into_iter()
+                            .filter_map(|mut link| {
+                                let target = CASE.captures(&link.number)?;
+                                self.tasks.get(&target[2])?;
+                                if link.court.is_empty() {
+                                    link.court = court.to_owned();
+                                } else if !self.courts.contains_key(&link.court) {
+                                    let (name, _) = self
+                                        .courts
+                                        .iter()
+                                        .find(|(_, code)| **code == link.court)?;
+                                    link.court.clone_from(name);
+                                }
+                                Some(link)
+                            })
+                            .collect();
+                    }
                     if !observed.higher_cases.is_empty() {
                         let links = observed
                             .higher_cases
@@ -1254,6 +1295,52 @@ mod tests {
         }
         let filing = json!({"dma_csBasCtt":{"acsApelPrpndYmd":"20260101"}});
         assert!(higher_cases(&filing, None, "2025고단1", &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn mediation_references_are_separate_from_appeals() {
+        let kinds = [("머".into(), "555".into())].into();
+        let general = json!({
+            "dlt_reltCsLst":[
+                {"cortNm":"가상지법","userCsNo":"2026가단1"},
+                {"reltCsCortNm":"가상지법","userCsNo":"2026머15"},
+                {"reltCsCortCd":"000200","reltCsNo":"20265550000015"},
+                {"cortNm":"가상법원","userCsNo":"2026나5"}
+            ]
+        });
+        let progress = json!({"dlt_inscrtDtsLst":[
+            {"cortNm":"가상가정법원","userCsNo":"2026너8"}
+        ]});
+        let result = snapshot(
+            &general,
+            Some(&progress),
+            &kinds,
+            "CV",
+            "2026가단1",
+            "가상당사자",
+            vec![],
+        );
+        assert!(!result.order());
+        assert!(result.higher_cases.is_empty());
+        assert_eq!(
+            result.mediation_cases,
+            [
+                domain::CaseReference {
+                    court: "가상지법".into(),
+                    number: "2026머15".into()
+                },
+                domain::CaseReference {
+                    court: "000200".into(),
+                    number: "2026머15".into()
+                },
+                domain::CaseReference {
+                    court: "가상가정법원".into(),
+                    number: "2026너8".into()
+                },
+            ]
+            .into()
+        );
+        assert!(mediation_cases(&general, Some(&progress), "2026머15", &kinds).is_empty());
     }
 
     #[test]

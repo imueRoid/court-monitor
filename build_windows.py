@@ -9,6 +9,8 @@ import ddddocr
 import onnxruntime
 import PyInstaller.__main__
 from PIL import Image
+from desktop_app_updates import RUNTIME_FILE
+from scripts.package_windows_update import package, runtime_id
 from desktop_updates import VERSION_FILE, installed_version, version_parts
 
 
@@ -49,6 +51,10 @@ if __name__ == "__main__":
         version_file.write_text(args.version + "\n", encoding="utf-8")
         backend = target / "release/court-monitor-windows.exe"
         libraries = [runtime / "onnxruntime.dll", *runtime.glob("onnxruntime_providers*.dll"), *visual_cpp_runtime()]
+        runtime = runtime_id(root, libraries, model, logo)
+        runtime_file = Path(staging) / RUNTIME_FILE
+        runtime_file.write_text(runtime + "\n", encoding="ascii")
+        package(root, backend, args.version, runtime)
         PyInstaller.__main__.run([
             "--noconfirm", "--onedir", "--windowed", "--name", "CourtMonitorPC", "--distpath", staging,
             "--icon", str(icon), "--copy-metadata", "ddddocr", "--copy-metadata", "google-auth-oauthlib",
@@ -57,7 +63,7 @@ if __name__ == "__main__":
             "--add-data", f"{logo};.",
             "--add-data", f"{backend};runtime", "--add-data", f"{model};runtime",
             *(flag for library in libraries for flag in ("--add-data", f"{library};runtime")),
-            "--add-data", f"{version_file};.",
+            "--add-data", f"{version_file};.", "--add-data", f"{runtime_file};.",
             "--exclude-module", "fastapi", "--exclude-module", "uvicorn", "--exclude-module", "starlette",
             "--exclude-module", "playwright", "--exclude-module", "pytest",
             str(root / "desktop_web.py"),

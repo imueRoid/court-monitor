@@ -737,6 +737,34 @@ impl Store {
         })
     }
 
+    pub fn initialize_mediation_checks(&self, at: f64, settings: &Settings) -> Result<()> {
+        self.write(|db| {
+            if meta::<bool>(db, "mediation_case_checks_initialized")?.unwrap_or(false) {
+                return Ok(());
+            }
+            let mut stmt = db.prepare("SELECT id,snapshot FROM cases WHERE active
+                AND state='done' AND next_check IS NULL AND snapshot LIKE '%조정%' ORDER BY last_checked DESC")?;
+            let mut rows = stmt.query([])?;
+            let mut due = at;
+            while let Some(row) = rows.next()? {
+                let Ok(observed) = Observation::read(&row.get::<_, String>(1)?) else { continue; };
+                if observed.registered_higher_cases.iter().any(|case| crate::court::mediation_number(&case.number)) {
+                    continue;
+                }
+                let referred = ["판결 주문", "종국 결과"].iter().any(|key| observed.text(key).contains("조정"))
+                    || observed.progress.iter().flatten().any(|record| {
+                        let text: String = record.content.split_whitespace().collect();
+                        ["조정회부", "조정에회부", "조정으로회부", "조정사건"].iter().any(|word| text.contains(word))
+                    });
+                if referred {
+                    db.execute("UPDATE cases SET next_check=?1 WHERE id=?2", params![due, row.get::<_, String>(0)?])?;
+                    due += settings.request_gap_seconds.max(30) as f64;
+                }
+            }
+            set_meta(db, "mediation_case_checks_initialized", true)
+        })
+    }
+
     pub fn claim_case(&self, at: f64, s: &Settings) -> Result<Option<CaseJob>> {
         self.write(|db| {
             let refresh = case_refresh::refresh_state(db)?;
@@ -813,8 +841,8 @@ impl Store {
                     else { "다른 대리인이 확인되어 자동 조회를 종료했습니다." };
                 return log(db,&job.id,at,"info",message);
             }
-            if active && o.order() {
-                register_higher_cases(db, job, &mut o, at)?;
+            if active && (o.order() || !o.mediation_cases.is_empty()) {
+                register_related_cases(db, job, &mut o, at)?;
             }
             if o.counsel == previous.counsel && (current_lawyer.is_empty() || o.counsel.is_some()) {
                 o.opponent_filings.extend(previous.opponent_filings);
@@ -1102,7 +1130,7 @@ fn repair_masked_appeal_parties(db: &Connection, at: f64) -> Result<()> {
     }
 }
 
-fn register_higher_cases(
+fn register_related_cases(
     db: &Connection,
     job: &CaseJob,
     observed: &mut Observation,
@@ -1110,7 +1138,9 @@ fn register_higher_cases(
 ) -> Result<()> {
     let party = &job.party;
     let origin = format!("{} {}", job.court, job.number);
-    for link in &observed.higher_cases {
+    let ordered = observed.order();
+    let appeals = observed.higher_cases.iter().filter(|_| ordered);
+    for link in appeals.chain(&observed.mediation_cases) {
         if !observed.registered_higher_cases.insert(link.clone()) {
             continue;
         }
@@ -1126,7 +1156,16 @@ fn register_higher_cases(
                 &job.id,
                 at,
                 "info",
-                &format!("상급심 자동 등록 · {} {}", link.court, link.number),
+                &format!(
+                    "{} 자동 등록 · {} {}",
+                    if crate::court::mediation_number(&link.number) {
+                        "연관 조정사건"
+                    } else {
+                        "상급심"
+                    },
+                    link.court,
+                    link.number
+                ),
             )?;
         }
         db.execute(
@@ -1338,12 +1377,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mediation_registers_before_judgment_and_schedules_its_hearing() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let ids = store.import(&[CaseInput {
+            court: "가상지법".into(),
+            case_number: "2026가단1".into(),
+            party: "등록당사자".into(),
+            representative: None,
+        }])?;
+        let at = now();
+        let parent = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(parent.id, ids[0]);
+        let related = Observation {
+            mediation_cases: [crate::domain::CaseReference {
+                court: parent.court.clone(),
+                number: "2026머14".into(),
+            }]
+            .into(),
+            higher_cases: [crate::domain::CaseReference {
+                court: parent.court.clone(),
+                number: "2026나14".into(),
+            }]
+            .into(),
+            ..Default::default()
+        };
+        store.complete(&parent, related.clone(), at, &settings)?;
+        let child = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(child.number, "2026머14");
+        assert_eq!(child.party, parent.party);
+        assert_eq!(child.court, parent.court);
+        let hearing = Observation {
+            hearings: vec![Hearing {
+                day: local(at + 86400.0, settings.timezone)
+                    .date_naive()
+                    .to_string(),
+                clock: "10:00".into(),
+                kind: "조정기일".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.complete(&child, hearing, at, &settings)?;
+        assert_eq!(store.events(&child.id)?.len(), 1);
+        store.refresh(&parent.id)?;
+        let repeated = store.claim_case(now().max(at), &settings)?.unwrap();
+        assert_eq!(repeated.id, parent.id);
+        store.complete(&repeated, related, at, &settings)?;
+        store.write(|db| {
+            let cases: u32 = db.query_row("SELECT count(*) FROM cases", [], |row| row.get(0))?;
+            let links: u32 = db.query_row(
+                "SELECT count(*) FROM case_links WHERE parent_id=?1 AND child_id=?2",
+                params![parent.id, child.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!((cases, links), (2, 1));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn editing_case_details_rechecks_the_new_key_and_keeps_calendar_events_separate() -> Result<()>
     {
         let folder = tempfile::tempdir()?;
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
         let settings = Settings::from_env()?;
-        let at = now() + 1.0;
         let input =
             |court: &str, number: &str, party: &str, representative: Option<&str>| CaseInput {
                 court: court.into(),
@@ -1364,6 +1463,7 @@ mod tests {
             )?;
             Ok(())
         })?;
+        let at = now();
         let start = store.claim_case(at, &settings)?.unwrap();
         let observation = Observation {
             hearings: vec![Hearing {
@@ -1385,12 +1485,14 @@ mod tests {
         ));
         let current = input("가상지법", "2025가단10", "박가상", Some(""));
         store.refresh(id)?;
-        let stale = store.claim_case(now().max(at), &settings)?.unwrap();
+        let at = now();
+        let stale = store.claim_case(at, &settings)?.unwrap();
         assert!(matches!(store.edit_case(id, &current)?, EditCase::Updated));
         assert!(matches!(
             store.edit_case(id, &current)?,
             EditCase::Unchanged
         ));
+        let at = now();
         store.complete(&stale, observation.clone(), at, &settings)?;
         assert!(store.events(id)?.is_empty());
         assert!(store.claim_event(at)?.is_none());
@@ -1422,6 +1524,7 @@ mod tests {
                 .len(),
             1
         );
+        let at = now();
         let job = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(job.court, "다른법원");
         assert_eq!(job.number, "2025나20");

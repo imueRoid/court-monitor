@@ -200,27 +200,41 @@ jobs:
           & $compiler "/DAppVersion=$env:APP_VERSION" installer/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install and test the packaged Windows app
+        timeout-minutes: 7
         run: |
           $appDir = Join-Path $env:RUNNER_TEMP "CourtMonitorPC-release-check"
           $report = Join-Path $env:RUNNER_TEMP "court-monitor-pc-report.json"
           $setup = Start-Process -FilePath "dist/CourtMonitorPC-Setup.exe" -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", ('/DIR="{0}"' -f $appDir)
-          ) -Wait -PassThru
+          ) -PassThru
+          if (-not $setup.WaitForExit(120000)) {
+            Stop-Process -Id $setup.Id -Force
+            throw "Windows installer did not exit within two minutes"
+          }
           if ($setup.ExitCode -ne 0) { throw "Installer exited with code $($setup.ExitCode)" }
           $app = Start-Process -FilePath "$appDir/CourtMonitorPC.exe" -ArgumentList @(
             "--self-test", ('--report "{0}"' -f $report)
-          ) -Wait -PassThru
+          ) -PassThru
+          if (-not $app.WaitForExit(150000)) {
+            $trace = [System.IO.Path]::ChangeExtension($report, ".trace")
+            if (Test-Path $trace) { Get-Content $trace }
+            Stop-Process -Id $app.Id -Force
+            throw "Installed Windows self-test did not exit within 150 seconds"
+          }
           $result = Get-Content $report -Raw | ConvertFrom-Json
           $result | ConvertTo-Json
           if ($app.ExitCode -ne 0 -or -not $result.ok -or $result.version -ne $env:APP_VERSION -or
-              -not $result.sqlite -or -not $result.windows_encryption -or -not $result.web_workflow -or $result.ocr_digits -ne 6) {
+              -not $result.sqlite -or -not $result.windows_encryption -or -not $result.web_workflow -or -not $result.app_update_rollback -or $result.ocr_digits -ne 6) {
             throw "Installed Windows app did not pass its self-test"
           }
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           name: windows-installer
-          path: dist/CourtMonitorPC-Setup.exe
+          path: |
+            dist/CourtMonitorPC-Setup.exe
+            dist/court-monitor-app-windows-amd64.zip
+            dist/court-monitor-windows-update.json
           if-no-files-found: error
 
   release:
@@ -244,10 +258,11 @@ jobs:
         run: |
           version=$(jq -er .version court-monitor-update.json)
           test "$version" = "$APP_VERSION"
-          jq -n --arg version "$version" --arg installer CourtMonitorPC-Setup.exe \
-            '{version:$version,installer:$installer}' > court-monitor-windows-update.json
+          test "$(jq -er .version court-monitor-windows-update.json)" = "$version"
+          test "$(jq -er .package court-monitor-windows-update.json)" = court-monitor-app-windows-amd64.zip
+          printf '%s  %s\n' "$(jq -er .sha256 court-monitor-windows-update.json)" court-monitor-app-windows-amd64.zip | sha256sum --check
           python -m release_notes "$version" > release-notes.md
           gh release create "app-v$version" court-monitor-update.json court-monitor-app-linux-amd64.zip \
-            court-monitor-windows-update.json CourtMonitorPC-Setup.exe \
+            court-monitor-windows-update.json court-monitor-app-windows-amd64.zip CourtMonitorPC-Setup.exe \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Court Monitor $version · NAS 및 Windows" --notes-file release-notes.md --generate-notes

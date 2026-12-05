@@ -21,7 +21,6 @@ use axum::{
     routing::get,
     Json, Router,
 };
-#[cfg(not(windows))]
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -44,9 +43,7 @@ use tokio::{
 };
 
 #[cfg(windows)]
-type UpdateRelease = String;
-#[cfg(not(windows))]
-type UpdateRelease = Release;
+use crate::windows_update::{Release, Updates};
 
 pub struct App {
     pub settings: Arc<Settings>,
@@ -56,19 +53,27 @@ pub struct App {
     pub journal: Journal,
     pub build: Value,
     database_health: watch::Receiver<(Instant, bool)>,
-    #[cfg(not(windows))]
     updates: Updates,
     installed: String,
-    release_cache: Mutex<Option<(Instant, Option<UpdateRelease>)>>,
-    #[cfg(not(windows))]
+    release_cache: Mutex<Option<(Instant, Option<Release>)>>,
     staging: Mutex<()>,
-    #[cfg(not(windows))]
     restart: watch::Sender<bool>,
     #[cfg(not(windows))]
     accepted: PathBuf,
 }
 
 impl App {
+    fn ready_for_update(&self) -> bool {
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            self.accepted.is_file()
+        }
+    }
+
     pub fn database_healthy(&self) -> bool {
         let (checked, healthy) = *self.database_health.borrow();
         healthy && checked.elapsed() < Duration::from_secs(6)
@@ -212,55 +217,67 @@ async fn check(State(app): State<Arc<App>>) -> Response {
 
 #[cfg(windows)]
 async fn check(State(app): State<Arc<App>>) -> Response {
-    let status = if env::var("COURT_AUTO_UPDATE").as_deref() == Ok("false") {
-        ("disabled", None)
+    let (latest, status) = if !app.updates.enabled(&app.installed) {
+        (None, "disabled")
     } else {
         let mut cache = app.release_cache.lock().await;
         if cache
             .as_ref()
             .is_none_or(|(checked, _)| checked.elapsed() >= Duration::from_secs(300))
         {
-            *cache = Some((
-                Instant::now(),
-                crate::windows_update::latest(&app.installed)
-                    .await
-                    .ok()
-                    .flatten(),
-            ));
+            match app.updates.latest(&app.installed).await {
+                Ok(latest) => *cache = Some((Instant::now(), latest)),
+                Err(_) => {
+                    if let Some((checked, Some(_))) = cache.as_mut() {
+                        *checked = Instant::now();
+                    } else {
+                        return private(
+                            Json(Status {
+                                current: &app.installed,
+                                latest: None,
+                                status: "unavailable",
+                            })
+                            .into_response(),
+                        );
+                    }
+                }
+            }
         }
-        let latest = cache.as_ref().and_then(|(_, latest)| latest.clone());
-        (
-            if latest.is_some() {
-                "installer_required"
-            } else {
-                "current"
-            },
-            latest,
-        )
+        match cache.as_ref().and_then(|(_, latest)| latest.as_ref()) {
+            Some(latest) => {
+                let status = if !app.updates.compatible(latest) {
+                    "installer_required"
+                } else if latest.version == app.updates.marker("failed") {
+                    "failed"
+                } else {
+                    "available"
+                };
+                (Some(latest.version.clone()), status)
+            }
+            None => (None, "current"),
+        }
     };
     private(
         Json(Status {
             current: &app.installed,
-            latest: status.1,
-            status: status.0,
+            latest,
+            status,
         })
         .into_response(),
     )
 }
 
-#[cfg(not(windows))]
 #[derive(Deserialize)]
 struct Apply {
     version: String,
 }
 
-#[cfg(not(windows))]
 async fn apply(State(app): State<Arc<App>>, Json(payload): Json<Apply>) -> Response {
     let Ok(_guard) = app.staging.try_lock() else {
         return error(StatusCode::CONFLICT, "업데이트를 이미 준비하고 있습니다.");
     };
     if !app.updates.enabled(&app.installed)
-        || !app.accepted.is_file()
+        || !app.ready_for_update()
         || !app.updates.marker("pending").is_empty()
         || *app.restart.borrow()
     {
@@ -269,7 +286,14 @@ async fn apply(State(app): State<Arc<App>>, Json(payload): Json<Apply>) -> Respo
             "현재 업데이트를 적용할 수 없습니다. 잠시 후 다시 시도하세요.",
         );
     }
-    let latest = match app.updates.latest().await {
+    #[cfg(windows)]
+    let latest = app.updates.latest(&app.installed).await;
+    #[cfg(not(windows))]
+    let latest =
+        app.updates.latest().await.map(|latest| {
+            latest.filter(|release| version(&release.version) > version(&app.installed))
+        });
+    let latest = match latest {
         Ok(latest) => latest,
         Err(_) => {
             return error(
@@ -279,11 +303,17 @@ async fn apply(State(app): State<Arc<App>>, Json(payload): Json<Apply>) -> Respo
         }
     };
     *app.release_cache.lock().await = Some((Instant::now(), latest.clone()));
-    let Some(release) =
-        latest.filter(|release| version(&release.version) > version(&app.installed))
-    else {
+    let Some(release) = latest else {
         return error(StatusCode::CONFLICT, "현재 적용할 새 버전이 없습니다.");
     };
+    #[cfg(windows)]
+    if !app.updates.compatible(&release) {
+        return error(
+            StatusCode::CONFLICT,
+            "Windows 설치 파일 업데이트가 필요합니다.",
+        );
+    }
+    #[cfg(not(windows))]
     if release.runtime != app.updates.runtime {
         return error(
             StatusCode::CONFLICT,
@@ -345,6 +375,7 @@ pub async fn run_listener(
     store.initialize_regular_polling(crate::store::now(), &settings)?;
     store.initialize_higher_case_checks(crate::store::now(), &settings)?;
     store.initialize_registered_counsel_checks(crate::store::now())?;
+    store.initialize_mediation_checks(crate::store::now(), &settings)?;
     let auth = Arc::new(Auth::new(store.clone(), &settings)?);
     let google = Arc::new(Google::new(store.clone(), settings.clone())?);
     let broker_cleanup = google.broker_enabled().then(|| {
@@ -371,20 +402,20 @@ pub async fn run_listener(
         build,
         #[cfg(not(windows))]
         updates: Updates::from_env()?,
+        #[cfg(windows)]
+        updates: Updates::new(
+            settings
+                .database
+                .parent()
+                .context("missing Windows data folder")?,
+        )?,
         installed,
         release_cache: Mutex::new(None),
-        #[cfg(not(windows))]
         staging: Mutex::new(()),
-        #[cfg(not(windows))]
         restart,
         #[cfg(not(windows))]
         accepted: directory.join("accepted"),
     });
-    #[cfg(windows)]
-    let _restart = restart;
-    #[cfg(windows)]
-    let updates = get(check);
-    #[cfg(not(windows))]
     let updates = get(check).post(apply);
     let protected = api::protected()
         .route("/api/update", updates)
