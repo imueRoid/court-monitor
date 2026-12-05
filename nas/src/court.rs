@@ -363,10 +363,14 @@ fn mediation_cases(
             items(&response["dlt_reltCsLst"]).chain(items(&response["dlt_inscrtDtsLst"]))
         })
         .filter_map(|row| {
-            let raw = first(row, &["userCsNo", "csNo"]);
-            let candidate = number(&official_number(raw, kinds)).ok()?;
+            let candidate = ["userCsNo", "reltCsNo", "csNo"]
+                .into_iter()
+                .find_map(|key| number(&official_number(&row[key], kinds)).ok())?;
             mediation_number(&candidate).then(|| domain::CaseReference {
-                court: plain(first(row, &["cortNm", "cortCd"])),
+                court: plain(first(
+                    row,
+                    &["reltCsCortNm", "cortNm", "reltCsCortCd", "cortCd"],
+                )),
                 number: candidate,
             })
         })
@@ -1299,8 +1303,8 @@ mod tests {
         let general = json!({
             "dlt_reltCsLst":[
                 {"cortNm":"가상지법","userCsNo":"2026가단1"},
-                {"cortNm":"가상지법","userCsNo":"2026머15"},
-                {"cortCd":"000200","csNo":"20265550000015"},
+                {"reltCsCortNm":"가상지법","userCsNo":"2026머15"},
+                {"reltCsCortCd":"000200","reltCsNo":"20265550000015"},
                 {"cortNm":"가상법원","userCsNo":"2026나5"}
             ]
         });
