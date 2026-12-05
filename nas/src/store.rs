@@ -1494,7 +1494,7 @@ mod tests {
         store.complete(&stale, observation.clone(), at, &settings)?;
         assert!(store.events(id)?.is_empty());
         assert!(store.claim_event(at)?.is_none());
-        let job = store.claim_case(at, &settings)?.unwrap();
+        let job = store.claim_case(now().max(at), &settings)?.unwrap();
         assert_eq!(job.party, "박가상");
         assert_eq!(job.lawyer_name, "");
         store.complete(&job, observation.clone(), at, &settings)?;
