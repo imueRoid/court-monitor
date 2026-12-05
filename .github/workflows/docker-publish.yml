@@ -213,14 +213,17 @@ jobs:
           $result = Get-Content $report -Raw | ConvertFrom-Json
           $result | ConvertTo-Json
           if ($app.ExitCode -ne 0 -or -not $result.ok -or $result.version -ne $env:APP_VERSION -or
-              -not $result.sqlite -or -not $result.windows_encryption -or -not $result.web_workflow -or $result.ocr_digits -ne 6) {
+              -not $result.sqlite -or -not $result.windows_encryption -or -not $result.web_workflow -or -not $result.app_update_rollback -or $result.ocr_digits -ne 6) {
             throw "Installed Windows app did not pass its self-test"
           }
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           name: windows-installer
-          path: dist/CourtMonitorPC-Setup.exe
+          path: |
+            dist/CourtMonitorPC-Setup.exe
+            dist/court-monitor-app-windows-amd64.zip
+            dist/court-monitor-windows-update.json
           if-no-files-found: error
 
   release:
@@ -244,10 +247,11 @@ jobs:
         run: |
           version=$(jq -er .version court-monitor-update.json)
           test "$version" = "$APP_VERSION"
-          jq -n --arg version "$version" --arg installer CourtMonitorPC-Setup.exe \
-            '{version:$version,installer:$installer}' > court-monitor-windows-update.json
+          test "$(jq -er .version court-monitor-windows-update.json)" = "$version"
+          test "$(jq -er .package court-monitor-windows-update.json)" = court-monitor-app-windows-amd64.zip
+          printf '%s  %s\n' "$(jq -er .sha256 court-monitor-windows-update.json)" court-monitor-app-windows-amd64.zip | sha256sum --check
           python -m release_notes "$version" > release-notes.md
           gh release create "app-v$version" court-monitor-update.json court-monitor-app-linux-amd64.zip \
-            court-monitor-windows-update.json CourtMonitorPC-Setup.exe \
+            court-monitor-windows-update.json court-monitor-app-windows-amd64.zip CourtMonitorPC-Setup.exe \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Court Monitor $version · NAS 및 Windows" --notes-file release-notes.md --generate-notes

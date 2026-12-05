@@ -85,10 +85,13 @@ async fn run() -> anyhow::Result<()> {
             // Tests use an ephemeral port. The installed launcher uses a stable OAuth callback port.
             tokio::fs::write(runtime.join("address"), listener.local_addr()?.to_string()).await?;
             let journal = diagnostics::Journal::from_env()?;
-            web::run_listener(&runtime, listener, &journal, async {
+            if web::run_listener(&runtime, listener, &journal, async {
                 let _ = spawn_blocking(|| std::io::stdin().read(&mut [0])).await;
             })
-            .await?;
+            .await?
+            {
+                std::process::exit(windows_update::RESTART);
+            }
         }
         _ => bail!("run CourtMonitorPC.exe to open the Windows application"),
     }

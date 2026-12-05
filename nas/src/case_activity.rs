@@ -599,7 +599,7 @@ fn case_chain(db: &Connection, id: &str, zone: Tz) -> Result<Value> {
         let (case, observed) = case_ref(row)?;
         let state: String = row.get("state")?;
         let parents: Vec<String> = serde_json::from_str(&row.get::<_, String>("parents")?)?;
-        cases.push(json!({"case":case,"current":case.id==id,"parents":parents,
+        cases.push(json!({"case":case,"current":case.id==id,"parents":parents,"mediation":crate::court::mediation_number(&case.number),
             "origin":row.get::<_,String>("higher_case_origin")?,
             "state":state,"order":observed.order().then(|| observed.text("판결 주문")),
             "finality":observed.finalized().then(|| day(observed.text("확정 여부"))),

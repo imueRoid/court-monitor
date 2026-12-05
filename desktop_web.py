@@ -8,10 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
@@ -19,11 +21,13 @@ import webbrowser
 
 from PIL import Image, ImageDraw, ImageFont
 
+from desktop_app_updates import AppUpdates, EXE, RESTART, Release
 from desktop_runtime import SingleInstance, Startup, VERSION, WindowsVault, data_directory
 from server.store import Store
 
 PORT = 17861
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+INSTALLED = Release(VERSION, ASSETS)
 TITLE = "사건 일정 관리 PC"
 LOCAL = build_opener(ProxyHandler({}))
 
@@ -40,9 +44,11 @@ def get_local(address, route, *, headers=None, payload=None):
     return LOCAL.open(request, timeout=4)
 
 
-def backend_environment(folder, *, testing=False):
+def backend_environment(folder, version=VERSION, runtime_id="", *, testing=False):
     env = {**os.environ, "DATABASE_PATH": str(folder / "cases.sqlite3"), "TZ": "Asia/Seoul",
-           "COOKIE_SECURE": "false", "COURT_GOOGLE_BROKER_ENABLED": "false", "COURT_MONITOR_VERSION": VERSION,
+           "COOKIE_SECURE": "false", "COURT_GOOGLE_BROKER_ENABLED": "false", "COURT_MONITOR_VERSION": version,
+           "COURT_WINDOWS_RUNTIME": runtime_id,
+           "PATH": str(ASSETS / "runtime") + os.pathsep + os.environ.get("PATH", ""),
            "COURT_OCR_LIBRARY": str(ASSETS / "runtime/onnxruntime.dll"),
            "COURT_OCR_MODEL": str(ASSETS / "runtime/common_old.onnx")}
     if testing:
@@ -82,7 +88,7 @@ def sqlite_connection(path):
 
 
 @contextmanager
-def backend(folder, port=PORT, *, testing=False):
+def backend(folder, port=PORT, *, release=INSTALLED, runtime_id="", testing=False):
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="court-monitor-pc-") as name:
         runtime = Path(name)
@@ -91,8 +97,9 @@ def backend(folder, port=PORT, *, testing=False):
             log.replace(folder / "windows-launcher.log.1")
         with log.open("ab") as output:
             process = subprocess.Popen(
-                [str(ASSETS / "runtime/court-monitor-windows.exe"), "--serve", str(runtime), str(port)],
-                cwd=ASSETS, env=backend_environment(folder, testing=testing), stdin=subprocess.PIPE,
+                [str(release.root / EXE), "--serve", str(runtime), str(port)],
+                cwd=release.root, env=backend_environment(folder, release.version, runtime_id, testing=testing),
+                stdin=subprocess.PIPE,
                 stdout=output, stderr=output, creationflags=subprocess.CREATE_NO_WINDOW,
             )
             try:
@@ -102,18 +109,42 @@ def backend(folder, port=PORT, *, testing=False):
                         address = "http://" + (runtime / "address").read_text("ascii").strip()
                         with get_local(address, "/health") as response:
                             health = json.load(response)
-                        if health.get("platform") == "windows" and health.get("version") == VERSION:
-                            yield address
+                        if health.get("platform") == "windows" and health.get("version") == release.version:
+                            yield address, process
                             return
                     time.sleep(0.1)
                 raise RuntimeError(f"Windows 앱을 시작하지 못했습니다. 포트 {port} 또는 로그 파일을 확인하세요.\n{log}")
             finally:
-                process.stdin.close()
+                try:
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
                 try:
                     process.wait(timeout=12)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+@contextmanager
+def start_release(folder, updates, port=PORT, *, testing=False):
+    while True:
+        candidate = updates.pending()
+        release = candidate or updates.release("active") or updates.installed
+        with ExitStack() as child:
+            try:
+                address, process = child.enter_context(
+                    backend(folder, port, release=release, runtime_id=updates.runtime, testing=testing)
+                )
+            except (OSError, RuntimeError):
+                if release == updates.installed:
+                    raise
+                updates.reject(release)
+                continue
+            if candidate is not None:
+                updates.confirm(candidate)
+            yield address, process
+            return
 
 
 def open_dashboard(address):
@@ -124,14 +155,14 @@ def open_dashboard(address):
         notify(f"브라우저에서 다음 주소를 여세요.\n{address}/login")
 
 
-def run_tray(address, startup):
+def run_tray(address, startup, process, *, first):
     import pystray
 
     cleanup = Startup()
     with sqlite_connection(data_directory() / "cases.sqlite3") as db:
         row = db.execute("SELECT value FROM meta WHERE key='desktop_preferences'").fetchone()
         preferences = json.loads(row[0]) if row else {}
-    if not (startup and preferences.get("background")):
+    if first and not (startup and preferences.get("background")):
         open_dashboard(address)
 
     def show():
@@ -146,13 +177,27 @@ def run_tray(address, startup):
         except OSError as exc:
             notify(str(exc))
 
+    stopping = threading.Event()
+
+    def stop(running, _):
+        stopping.set()
+        running.stop()
+
+    def watch(running):
+        running.visible = True
+        while not stopping.wait(0.25) and process.poll() is None:
+            pass
+        if not stopping.is_set():
+            running.stop()
+
     icon = Image.open(ASSETS / "court-monitor-icon.png").convert("RGBA")
     tray = pystray.Icon("court-monitor-pc", icon, TITLE, pystray.Menu(
         pystray.MenuItem("사건 관리 열기", show, default=True),
         pystray.MenuItem("Windows 로그인 시 실행", toggle_startup, checked=lambda _: cleanup.enabled()),
-        pystray.MenuItem("완전히 종료", lambda running, _: running.stop()),
+        pystray.MenuItem("완전히 종료", stop),
     ))
-    tray.run()
+    tray.run(setup=watch)
+    return stopping.is_set()
 
 
 def self_test(report):
@@ -168,7 +213,7 @@ def self_test(report):
             store.set_meta("google_calendar", {"id": "fixture-calendar", "summary": "가상 캘린더"})
             backup_legacy_database(folder)
             assert (folder / "cases-before-web.sqlite3").is_file()
-            with backend(folder, 0, testing=True) as address:
+            with backend(folder, 0, testing=True) as (address, _):
                 headers = {"Origin": address}
                 with get_local(address, "/api/setup", headers=headers,
                                payload={"password": "test-password", "lawyer_name": "가상변호사"}) as response:
@@ -193,6 +238,24 @@ def self_test(report):
                 assert parse_qs(google.query)["redirect_uri"] == [callback]
                 with get_local(address, "/api/update", headers=headers) as response:
                     assert json.load(response)["status"] == "disabled"
+            updates = AppUpdates(folder, INSTALLED)
+            assert updates.runtime
+            for version in ("99.0.1", "99.0.2"):
+                root = updates.versions / version
+                (root / "runtime").mkdir(parents=True)
+                shutil.copytree(ASSETS / "server/static", root / "server/static")
+                (root / "runtime-id").write_text(updates.runtime, encoding="ascii")
+                if version == "99.0.1":
+                    shutil.copy2(ASSETS / EXE, root / EXE)
+                else:
+                    (root / EXE).write_bytes(b"MZ")
+                (updates.root / "pending").write_text(version, encoding="ascii")
+                with start_release(folder, updates, 0, testing=True) as (address, _):
+                    with get_local(address, "/health") as response:
+                        assert json.load(response)["version"] == "99.0.1"
+                    with get_local(address, "/api/cases", headers={"Cookie": headers["Cookie"]}) as response:
+                        assert json.load(response)["cases"][0]["id"] == case_id
+            assert (updates.root / "failed").read_text(encoding="ascii").strip() == "99.0.2"
             assert WindowsVault(store).get("google_tokens") == {"token": "legacy-fixture"}
             image = Image.new("RGB", (180, 70), "white")
             font = ImageFont.truetype(str(Path(os.environ["WINDIR"]) / "Fonts" / "arial.ttf"), 42)
@@ -207,7 +270,7 @@ def self_test(report):
             digits = ocr.stdout.strip()
             assert len(digits) == 6 and digits.isascii() and digits.isdigit()
             outcome = {"ok": True, "version": VERSION, "sqlite": True, "windows_encryption": True,
-                       "ocr_digits": len(digits), "web_workflow": True}
+                       "ocr_digits": len(digits), "web_workflow": True, "app_update_rollback": True}
     except Exception as exc:
         outcome = {"ok": False, "error": repr(exc)}
     report = Path(report)
@@ -232,8 +295,17 @@ def main():
                 open_dashboard(f"http://127.0.0.1:{PORT}")
             return 0
         backup_legacy_database(folder)
-        with backend(folder) as address:
-            run_tray(address, args.startup)
+        updates = AppUpdates(folder, INSTALLED)
+        first = True
+        while True:
+            with start_release(folder, updates) as (address, process):
+                if run_tray(address, args.startup, process, first=first):
+                    break
+                if process.poll() != RESTART or updates.pending() is None:
+                    if process.poll():
+                        raise RuntimeError(f"Windows 앱이 종료되었습니다. 다음 로그를 확인하세요.\n{folder / 'windows-launcher.log'}")
+                    break
+            first = False
         return 0
     except (OSError, RuntimeError, sqlite3.Error) as exc:
         notify(str(exc))
