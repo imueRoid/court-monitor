@@ -425,6 +425,7 @@ fn summarize(
     progress: Option<&Value>,
     current: &str,
     party: &str,
+    lookup_party: &str,
     kinds: &HashMap<String, String>,
 ) -> BTreeMap<String, String> {
     static BREAKS: LazyLock<Regex> =
@@ -597,21 +598,33 @@ fn summarize(
     if !result.is_empty() {
         appeals.push(result);
     }
-    let mut finality_day = [
-        domain::day(&plain(first(basic, &["csCfmtnYmd", "cfmtnYmd"]))),
-        progress
-            .map(|value| {
-                domain::day(&plain(first(
-                    &value["dma_csBasCtt"],
-                    &["csCfmtnYmd", "cfmtnYmd"],
-                )))
+    let acceptable = |date: &String| !date.is_empty() && date >= &day && date <= &today;
+    let responses = std::iter::once(data).chain(progress);
+    let mut finality_day = responses
+        .clone()
+        .flat_map(|response| {
+            ["csCfmtnYmd", "cfmtnYmd"]
+                .map(|field| domain::day(&plain(&response["dma_csBasCtt"][field])))
+        })
+        .find(acceptable)
+        .or_else(|| {
+            responses
+                .clone()
+                .map(|response| party_finality(response, party))
+                .find(acceptable)
+        })
+        .or_else(|| {
+            // This date in the basic fields belongs to the party selected in the lookup.
+            (!party.trim().is_empty()
+                && qualified_name(&json!(party)) == qualified_name(&json!(lookup_party)))
+            .then(|| {
+                responses
+                    .map(|response| domain::day(&plain(&response["dma_csBasCtt"]["btprtCfmtnYmd"])))
+                    .find(acceptable)
             })
-            .unwrap_or_default(),
-        party_finality(data, party),
-    ]
-    .into_iter()
-    .find(|at| !at.is_empty() && at >= &day && at <= &today)
-    .unwrap_or_default();
+            .flatten()
+        })
+        .unwrap_or_default();
     if finality_day.is_empty() && !day.is_empty() {
         finality_day = items(&data["dlt_hrngProgCurst"])
             .chain(
@@ -701,7 +714,7 @@ fn snapshot(
         docket.bind_counsel(counsel);
     }
     let mut o = Observation {
-        summary: summarize(data, progress, current, client, kinds),
+        summary: summarize(data, progress, current, client, party, kinds),
         warnings,
         case_category: category.to_owned(),
         party_role: role.to_owned(),
@@ -1428,6 +1441,35 @@ mod tests {
         assert!(!observe("이가상").finalized());
     }
 
+    #[test]
+    fn criminal_finality_uses_the_selected_party_date_and_progress_rows() {
+        let data = json!({"dma_csBasCtt":{
+            "btprtUltmtThrstCtt":"상고기각판결(무변론)",
+            "btprtUltmtYmd":"20250904",
+            "btprtCfmtnYmd":"20250904"
+        }});
+        let progress = json!({"dlt_acsCttLst":[
+            {"btprtNm":"김OO","btprtNmOrg":"김가상","btprtCfmtnYmd":"20250904"},
+            {"btprtNm":"이OO","btprtNmOrg":"이가상","btprtCfmtnYmd":""}
+        ]});
+        let finality = |progress, party| {
+            summarize(&data, progress, "2025도1", party, "김가상", &HashMap::new())["확정 여부"]
+                .clone()
+        };
+        assert_eq!(finality(None, "김가상"), "확정됨 (2025.09.04)");
+        assert_eq!(finality(None, "이가상"), UNKNOWN);
+        assert_eq!(finality(Some(&progress), "이가상"), UNKNOWN);
+        let visible = summarize(
+            &data,
+            Some(&progress),
+            "2025도1",
+            "김가상",
+            "이가상",
+            &HashMap::new(),
+        );
+        assert_eq!(visible["확정 여부"], "확정됨 (2025.09.04)");
+    }
+
     #[tokio::test]
     async fn oversized_chunked_response_is_rejected() -> Result<()> {
         use std::{
@@ -1706,6 +1748,7 @@ mod tests {
                 &data,
                 Some(progress),
                 "2024고단3",
+                "가상당사자",
                 "가상당사자",
                 &HashMap::new(),
             )["확정 여부"]

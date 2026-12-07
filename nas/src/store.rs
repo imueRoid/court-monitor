@@ -171,6 +171,19 @@ fn create_case(db: &Connection, case: &CaseInput, at: f64) -> Result<String> {
     Ok(id)
 }
 
+fn finalized_case(db: &Connection, id: &str) -> Result<bool> {
+    let snapshot = db
+        .query_row(
+            "SELECT snapshot FROM cases WHERE id=?1 AND state='done'",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(snapshot.as_deref().is_some_and(|snapshot| {
+        Observation::read(snapshot).is_ok_and(|observed| observed.finalized())
+    }))
+}
+
 fn lease_case(db: &Connection, id: String, at: f64) -> Result<CaseJob> {
     let (court, number, party, representative): (String, String, String, String) = db.query_row(
         "SELECT court,case_number,party,representative FROM cases WHERE id=?1",
@@ -278,11 +291,22 @@ impl Store {
             let at = now();
             for case in cases {
                 let values = params![case.court, case.case_number, case.party];
-                let existing = db.query_row("SELECT id FROM cases WHERE court=?1 AND case_number=?2 AND party=?3", values, |r| r.get(0)).optional()?;
+                let existing: Option<String> = db
+                    .query_row(
+                        "SELECT id FROM cases WHERE court=?1 AND case_number=?2 AND party=?3",
+                        values,
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 let id = if let Some(id) = existing {
                     if let Some(name) = &case.representative {
-                        db.execute("UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND representative!=?1 AND state!='other_counsel'",
-                            params![name, at, id])?;
+                        db.execute(
+                            "UPDATE cases SET representative=?1,
+                            manual=CASE WHEN ?4 THEN manual ELSE 1 END,
+                            next_check=CASE WHEN ?4 THEN next_check ELSE ?2 END
+                            WHERE id=?3 AND representative!=?1 AND state!='other_counsel'",
+                            params![name, at, id, finalized_case(db, &id)?],
+                        )?;
                     }
                     id
                 } else {
@@ -325,6 +349,7 @@ impl Store {
                 return Ok(EditCase::Duplicate);
             }
             let at = now();
+            let needs_lookup = lookup_changed || !finalized_case(db, id)?;
             if lookup_changed {
                 db.execute(
                     "INSERT INTO case_edit_history(case_id,edited_at,court,case_number,party,representative,snapshot)
@@ -363,12 +388,15 @@ impl Store {
                     [id],
                 )?;
                 db.execute(
-                    "UPDATE cases SET representative=?1,manual=1,next_check=?2,
-                      lease_until=0,lease_token='' WHERE id=?3",
-                    params![new_representative,at,id],
+                    "UPDATE cases SET representative=?1,
+                      manual=CASE WHEN ?4 THEN 1 ELSE manual END,
+                      next_check=CASE WHEN ?4 THEN ?2 ELSE next_check END,
+                      lease_until=CASE WHEN ?4 THEN 0 ELSE lease_until END,
+                      lease_token=CASE WHEN ?4 THEN '' ELSE lease_token END WHERE id=?3",
+                    params![new_representative,at,id,needs_lookup],
                 )?;
             }
-            log(db,id,at,"info","사건 정보를 수정하고 다시 조회합니다.")?;
+            log(db,id,at,"info",if needs_lookup { "사건 정보를 수정하고 다시 조회합니다." } else { "확정된 사건의 정보를 수정했습니다." })?;
             Ok(EditCase::Updated)
         })
     }
@@ -376,7 +404,7 @@ impl Store {
     pub fn refresh(&self, id: &str) -> Result<bool> {
         self.write(|db| {
             Ok(db.execute(
-                "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
+                "UPDATE cases SET manual=1,next_check=?1,detail_refresh_at=0 WHERE id=?2",
                 params![now(), id],
             )? != 0)
         })
@@ -402,8 +430,9 @@ impl Store {
         self.write(|db| {
             let time = now();
             let updated = db.execute(
-                "UPDATE cases SET representative=?1,manual=1,next_check=?2 WHERE id=?3 AND state!='other_counsel'",
-                params![if apply_all { "" } else { name }, time, id],
+                "UPDATE cases SET representative=?1,manual=CASE WHEN ?4 THEN manual ELSE 1 END,
+                   next_check=CASE WHEN ?4 THEN next_check ELSE ?2 END WHERE id=?3 AND state!='other_counsel'",
+                params![if apply_all { "" } else { name }, time, id, finalized_case(db, id)?],
             )? != 0;
             if updated && apply_all {
                 save_default_lawyer(db, name, time)?;
@@ -418,8 +447,9 @@ impl Store {
 
     pub fn active(&self, id: &str, active: bool) -> Result<bool> {
         self.write(|db| {
-            let changed = db.execute("UPDATE cases SET active=?1,next_check=CASE WHEN ?1 THEN ?2 ELSE next_check END WHERE id=?3 AND state!='other_counsel'",
-                params![active,now(),id])? != 0;
+            let changed = db.execute("UPDATE cases SET active=?1,
+                next_check=CASE WHEN ?1 AND NOT ?4 THEN ?2 ELSE next_check END WHERE id=?3 AND state!='other_counsel'",
+                params![active,now(),id,finalized_case(db, id)?])? != 0;
             if changed && !active {
                 finish_bulk_check(db, id, "skipped")?;
             }
@@ -436,6 +466,7 @@ impl Store {
             let Some((snapshot,manual,lease,checked,last,state,bulk_pending)) = row else { return Ok(None); };
             if state == "other_counsel" { return Ok(Some(json!({"queued":false,"reason":"other_counsel"}))); }
             let observed = Observation::read(&snapshot)?;
+            if state == "done" && observed.finalized() { return Ok(Some(json!({"queued":false,"reason":"finalized"}))); }
             let at = now();
             let has_detail = if observed.order() { observed.summary.contains_key("확정 여부") }
                 else { observed.progress.is_some() };
@@ -602,7 +633,7 @@ impl Store {
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
                 "calendar_error":row.get::<_,String>("calendar_error")?,"observed":observed,"case_category":case_category,
-                "party_role":observed.party_role,"refresh_pending":row.get::<_,bool>("manual")?||row.get::<_,f64>("lease_until")?>time||row.get::<_,bool>("bulk_pending")?,
+                "party_role":observed.party_role,"finalized":state=="done" && observed.finalized(),"refresh_pending":row.get::<_,bool>("manual")?||row.get::<_,f64>("lease_until")?>time||row.get::<_,bool>("bulk_pending")?,
                 "next_hearing":next_hearing,"show_progress":!observed.order(),
                 "progress_interval":if observed.order(){Value::Null}else{observed.interval(moment)}}));
         }
@@ -714,7 +745,7 @@ impl Store {
             let mut due = at;
             while let Some(row) = rows.next()? {
                 let Ok(observed) = Observation::read(&row.get::<_,String>(1)?) else { continue; };
-                if observed.registered_higher_cases.is_empty() && possible_higher_case(&observed) {
+                if !observed.finalized() && observed.registered_higher_cases.is_empty() && possible_higher_case(&observed) {
                     db.execute("UPDATE cases SET next_check=?1 WHERE id=?2", params![due, row.get::<_,String>(0)?])?;
                     due += settings.request_gap_seconds.max(30) as f64;
                 }
@@ -753,7 +784,7 @@ impl Store {
             let mut due = at;
             while let Some(row) = rows.next()? {
                 let Ok(observed) = Observation::read(&row.get::<_, String>(1)?) else { continue; };
-                if observed.registered_higher_cases.iter().any(|case| crate::court::mediation_number(&case.number)) {
+                if observed.finalized() || observed.registered_higher_cases.iter().any(|case| crate::court::mediation_number(&case.number)) {
                     continue;
                 }
                 let referred = ["판결 주문", "종국 결과"].iter().any(|key| observed.text(key).contains("조정"))
@@ -767,6 +798,29 @@ impl Store {
                 }
             }
             set_meta(db, "mediation_case_checks_initialized", true)
+        })
+    }
+
+    pub fn clear_finalized_automatic_checks(&self) -> Result<()> {
+        self.write(|db| {
+            let mut stmt = db.prepare("SELECT id,snapshot,manual,next_check,
+                detail_refresh_at FROM cases WHERE state='done' AND (next_check IS NOT NULL OR
+                  EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=cases.id AND b.outcome='pending'))")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get("snapshot")?;
+                if !Observation::read(&raw).is_ok_and(|observed| observed.finalized()) {
+                    continue;
+                }
+                let id: String = row.get("id")?;
+                let due: Option<f64> = row.get("next_check")?;
+                let detail_at: f64 = row.get("detail_refresh_at")?;
+                if !row.get::<_, bool>("manual")? || due == Some(detail_at) && detail_at > 0.0 {
+                    db.execute("UPDATE cases SET next_check=NULL,manual=0 WHERE id=?1", [&id])?;
+                }
+                finish_bulk_check(db, &id, "skipped")?;
+            }
+            Ok(())
         })
     }
 
@@ -817,8 +871,9 @@ impl Store {
             let default_lawyer = meta::<String>(db, "lawyer_name")?.unwrap_or_default();
             let current_lawyer = if representative.is_empty() { &default_lawyer } else { &representative };
             if state != "other_counsel" && current_lawyer != &job.lawyer_name {
-                db.execute("UPDATE cases SET manual=1,next_check=?1,lease_until=0,lease_token='' WHERE id=?2",
-                    params![at,job.id])?;
+                let recheck = manual || state != "done" || !Observation::read(&snapshot).is_ok_and(|previous| previous.finalized());
+                db.execute("UPDATE cases SET manual=?1,next_check=?2,lease_until=0,lease_token='' WHERE id=?3",
+                    params![recheck,recheck.then_some(at),job.id])?;
                 return Ok(());
             }
             let mut previous = Observation::read(&snapshot)?;
@@ -865,10 +920,11 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM events WHERE case_id=?1 AND signature='reminder|file-appeal' AND NOT held)",
                     [&job.id], |row| row.get::<_,bool>(0),
                 )?;
+            let manual = manual && !o.finalized();
             let due = if manual { Some(at) } else { plan.next };
             db.execute("UPDATE cases SET state=?1,snapshot=?2,last_checked=?3,next_check=?4,last_error='',failures=0,
-                verdict_day=?5,verdict_count=?6,verdict_count_day=?7,lease_until=0,lease_token='' WHERE id=?8",
-                params![plan.state,serde_json::to_string(&o)?,at,due,plan.verdict_day,plan.count,plan.count_day,job.id])?;
+                verdict_day=?5,verdict_count=?6,verdict_count_day=?7,lease_until=0,lease_token='',manual=?8 WHERE id=?9",
+                params![plan.state,serde_json::to_string(&o)?,at,due,plan.verdict_day,plan.count,plan.count_day,manual,job.id])?;
             let signatures: BTreeSet<_> = o.hearings.iter().map(Hearing::signature).collect();
             for hearing in o.calendar_hearings(moment) {
                 observe_event(db, job, hearing, &o, &signatures, moment)?;
@@ -1719,7 +1775,7 @@ mod tests {
             representative: None,
         }])?[0];
         store.write(|db| {
-            let previous = json!({"summary":{"판결 주문":"기각","확정 여부":"확정됨 (2025.02.01)"},
+            let previous = json!({"summary":{"판결 주문":"기각"},
                 "progress":[{"day":"2025-02-01","content":"즉시항고장 제출","result":""}]});
             db.execute(
                 "UPDATE cases SET state='done',snapshot=?1,next_check=NULL WHERE id=?2",
@@ -2334,9 +2390,36 @@ mod tests {
         assert_eq!(summary["선고일자"], "2026.01.31");
         assert_eq!(summary["상소사건번호"], "2026나10");
         assert_eq!(summary["확정 여부"], "확정됨 (2026.02.27)");
-        assert_eq!(store.detail_refresh(id)?.unwrap()["reason"], "fresh");
+        assert_eq!(store.detail_refresh(id)?.unwrap()["reason"], "finalized");
+        assert_eq!(row["finalized"], true);
+        assert!(store.active(id, false)?);
+        assert!(store.active(id, true)?);
+        assert!(store.set_representative(id, "가상변호사", false)?);
+        assert_eq!(store.bulk_refresh()?.total, 0);
+
+        store.write(|db| {
+            // Simulate a refresh queued by opening the detail view on the old version.
+            db.execute(
+                "UPDATE cases SET manual=1,next_check=?1,detail_refresh_at=?1 WHERE id=?2",
+                params![at, id],
+            )?;
+            db.execute("INSERT INTO case_bulk_refresh(case_id) VALUES (?1)", [id])?;
+            Ok(())
+        })?;
+        store.clear_finalized_automatic_checks()?;
+        assert_eq!(store.bulk_refresh()?.pending, 0);
+        assert!(store.claim_case(now(), &settings)?.is_none());
+        store.set_refresh_policy(
+            RefreshPolicy::Sequential {
+                seconds: Some(5),
+                minutes: 1,
+            },
+            now(),
+        )?;
+        assert!(store.claim_case(now(), &settings)?.is_none());
 
         assert!(store.refresh(id)?);
+        store.clear_finalized_automatic_checks()?;
         let at = now();
         let job = store
             .claim_case(at, &settings)?
