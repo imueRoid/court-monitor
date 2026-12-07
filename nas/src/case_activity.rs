@@ -184,7 +184,7 @@ pub(super) fn record_changes(
     previous: &Observation,
     observed: &Observation,
     at: f64,
-) -> Result<()> {
+) -> Result<usize> {
     let today = local(at, Seoul).date_naive().to_string();
     let mut changes = hearing_changes(previous, observed, &today);
     if let (Some(old), Some(new)) = (&previous.progress, &observed.progress) {
@@ -237,20 +237,21 @@ pub(super) fn record_changes(
             after,
         ));
     }
-    for change in &changes {
-        db.execute(
+    let mut inserted = 0;
+    for change in changes {
+        inserted += db.execute(
             "INSERT OR IGNORE INTO case_changes(case_id,detected_at,kind,before_text,after_text,source_key)
              VALUES (?1,?2,?3,?4,?5,?6)",
             params![case_id,at,change.kind,change.before,change.after,change.source],
         )?;
     }
-    if !changes.is_empty() {
+    if inserted > 0 {
         db.execute(
             "DELETE FROM case_changes WHERE id<=(SELECT MAX(id)-5000 FROM case_changes)",
             [],
         )?;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 #[derive(Clone, Serialize)]
@@ -738,14 +739,15 @@ mod tests {
         retain_progress_during_partial_lookup(&old.progress, &mut partial);
         assert_eq!(partial.progress, old.progress);
         store.write(|db| {
-            record_changes(db, id, &old, &updated, at)?;
-            record_changes(db, id, &updated, &updated, at + 1.0)?;
+            assert_eq!(record_changes(db, id, &old, &updated, at)?, 6);
+            assert_eq!(record_changes(db, id, &updated, &updated, at + 1.0)?, 0);
             // A row that briefly drops out of the public list remains one notice.
             let no_rows = Observation {
                 progress: Some(vec![]),
                 ..updated.clone()
             };
-            record_changes(db, id, &no_rows, &updated, at + 2.0)
+            assert_eq!(record_changes(db, id, &no_rows, &updated, at + 2.0)?, 0);
+            Ok(())
         })?;
         let changes = store.case_changes(ChangeFilter::All, None)?;
         let items = changes["items"].as_array().unwrap();

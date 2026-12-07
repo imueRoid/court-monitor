@@ -883,7 +883,8 @@ impl Store {
                 previous.summary.clear();
             }
             o.retain_judgment(&previous);
-            case_activity::record_changes(db, &job.id, &previous, &o, at)?;
+            let new_information = case_activity::record_changes(db, &job.id, &previous, &o, at)?;
+            let completed = format!("{} 정보 조회 완료(새 정보 {new_information}건)", job.number);
             case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
             if state == "other_counsel" && o.warnings.is_empty() {
                 o.manual_progress_updates = manual_progress_updates(&previous, &o);
@@ -899,7 +900,7 @@ impl Store {
                     last_error='',failures=0,lease_until=0,lease_token='' WHERE id=?3", params![serde_json::to_string(&o)?,at,job.id])?;
                 let message = if state == "other_counsel" { "종료된 사건의 진행 내역을 수동으로 확인했습니다." }
                     else { "다른 대리인이 확인되어 자동 조회를 종료했습니다." };
-                return log(db,&job.id,at,"info",message);
+                return log(db,&job.id,at,"info",&format!("{completed} · {message}"));
             }
             if active && (o.order() || !o.mediation_cases.is_empty()) {
                 register_related_cases(db, job, &mut o, at)?;
@@ -952,7 +953,8 @@ impl Store {
                 db.execute("UPDATE events SET payload=?1,payload_hash=?2,next_sync=?3,last_error='',failures=0 WHERE id=?4",
                     params![text,hash(&text),at,event.id])?;
             }
-            log(db,&job.id,at,"info",if plan.state=="done" {"사건정보 조회 완료 · 주문 확인"} else {"사건정보 조회 완료"})
+            let status = if plan.state == "done" { " · 주문 확인" } else { "" };
+            log(db, &job.id, at, "info", &format!("{completed}{status}"))
         })
     }
 
@@ -1987,6 +1989,10 @@ mod tests {
         let job = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(job.lawyer_name, "박가상");
         store.complete(&job, found, at, &settings)?;
+        assert_eq!(
+            store.logs()?[0]["message"],
+            "2026가단105 정보 조회 완료(새 정보 0건) · 다른 대리인이 확인되어 자동 조회를 종료했습니다."
+        );
         assert_eq!(store.detail_refresh(id)?.unwrap()["queued"], false);
         store.initialize_registered_counsel_checks(at + 1.0)?;
         assert!(store.claim_case(at + 86400.0, &settings)?.is_none());
@@ -2017,6 +2023,10 @@ mod tests {
             ..Default::default()
         };
         store.complete(&job, updates, at + 1.0, &settings)?;
+        assert_eq!(
+            store.logs()?[0]["message"],
+            "2026가단105 정보 조회 완료(새 정보 2건) · 종료된 사건의 진행 내역을 수동으로 확인했습니다."
+        );
         let row = &stopped()?["cases"][0];
         assert_eq!(row["state"], "other_counsel");
         assert_eq!(row["active"], 0);
@@ -2363,6 +2373,10 @@ mod tests {
             ..Default::default()
         };
         store.complete(&job, decided, at, &settings)?;
+        assert_eq!(
+            store.logs()?[0]["message"],
+            "2024가단10 정보 조회 완료(새 정보 1건) · 주문 확인"
+        );
         assert_eq!(store.detail_refresh(id)?.unwrap()["reason"], "requested");
         assert_eq!(store.detail_refresh(id)?.unwrap()["reason"], "pending");
 
