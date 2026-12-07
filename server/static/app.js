@@ -119,7 +119,7 @@ function updateRefreshScheduleFields() {
   $("refresh-hours-field").hidden = $("refresh-hours").disabled = mode !== "scheduled";
   $("refresh-schedule-hint").textContent = {
     default: "한국시간 09시·11시·14시·17시 기본 조회와 기일·선고에 따른 추가 조회를 적용합니다.",
-    sequential: "추적 사건을 등록 순서대로 조회하며, 한 건이 끝나면 입력한 초만큼 기다립니다.",
+    sequential: "자동 조회를 켠 모든 진행 중인 사건을 등록 순서대로 조회합니다. 한 건이 끝나면 입력한 초만큼 기다리며, 마지막 사건 뒤에는 첫 사건으로 돌아갑니다. 판결 주문이 확인된 사건의 후속 조회는 예정 시각이 지난 건만 순서대로 처리합니다.",
     scheduled: "24시간제 정각을 쉼표로 구분해 입력하세요. 예시 7, 8, 10, 14, 16, 18, 19",
   }[mode];
   const gap = state.config?.court_request_gap_seconds;

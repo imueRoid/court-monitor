@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 const SECRET: &str = "telegram_credentials";
 const DELIVERY: &str = "telegram_delivery";
 const PAIR_SECONDS: f64 = 600.0;
+const MESSAGE_LIMIT: usize = 4096;
 
 pub struct Telegram {
     store: Store,
@@ -50,6 +51,8 @@ struct Connection {
 #[derive(Default, Deserialize, Serialize)]
 struct Delivery {
     cursor: i64,
+    #[serde(default)]
+    next_part: Option<(i64, usize)>,
     retry_at: f64,
     failures: u32,
     last_error: String,
@@ -61,6 +64,8 @@ struct Change {
     court: String,
     number: String,
     kind: String,
+    before: String,
+    after: String,
 }
 
 struct BotError {
@@ -170,11 +175,34 @@ impl Change {
             "finality" => "확정 정보 확인",
             _ => "진행 정보 변경",
         };
-        format!(
-            "사건 일정 관리 · {label}\n{} {}\n앱의 업무 현황에서 변경사항을 확인하세요.",
-            self.court, self.number
-        )
+        let heading = format!("사건 일정 관리 · {label}\n{} {}", self.court, self.number);
+        match (self.before.as_str(), self.after.as_str()) {
+            ("", "") => heading,
+            ("", after) => format!("{heading}\n\n{after}"),
+            (before, "") => format!("{heading}\n\n{before}"),
+            (before, after) => format!("{heading}\n\n변경 전\n{before}\n\n변경 후\n{after}"),
+        }
     }
+}
+
+fn message_parts(message: &str) -> Vec<String> {
+    const CONTINUED: &str = "사건 일정 관리 · 이어서\n";
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+    let mut prefix = "";
+    // Count UTF-16 units so supplementary characters also fit the Bot API limit.
+    for (index, character) in message.char_indices() {
+        if units + character.len_utf16() > MESSAGE_LIMIT {
+            parts.push(format!("{prefix}{}", &message[start..index]));
+            start = index;
+            prefix = CONTINUED;
+            units = CONTINUED.encode_utf16().count();
+        }
+        units += character.len_utf16();
+    }
+    parts.push(format!("{prefix}{}", &message[start..]));
+    parts
 }
 
 impl Telegram {
@@ -288,12 +316,24 @@ impl Telegram {
         else {
             return Ok(());
         };
-        match self.send(&connection, &change.message()).await {
-            Ok(()) => {
+        let parts = message_parts(&change.message());
+        let part = state
+            .next_part
+            .filter(|(id, index)| *id == change.id && *index < parts.len())
+            .map_or(0, |(_, index)| index);
+        match self.send(&connection, &parts[part]).await {
+            Ok(()) if part + 1 == parts.len() => {
                 state = Delivery {
                     cursor: change.id,
                     ..Delivery::default()
-                }
+                };
+            }
+            Ok(()) => {
+                state = Delivery {
+                    cursor: state.cursor,
+                    next_part: Some((change.id, part + 1)),
+                    ..Delivery::default()
+                };
             }
             Err(error) => {
                 state.failures = state.failures.saturating_add(1);
@@ -313,11 +353,14 @@ impl Telegram {
             return Ok(None);
         }
         let change = db.query_row(
-            "SELECT x.id,c.court,c.case_number,x.kind FROM case_changes x JOIN cases c ON c.id=x.case_id
+            "SELECT x.id,c.court,c.case_number,x.kind,x.before_text,x.after_text\n             FROM case_changes x JOIN cases c ON c.id=x.case_id
              WHERE x.id>?1 AND x.detected_at>=COALESCE((SELECT MAX(edited_at) FROM case_edit_history WHERE case_id=c.id),0)
              ORDER BY x.id LIMIT 1",
             [state.cursor],
-            |row| Ok(Change { id: row.get(0)?, court: row.get(1)?, number: row.get(2)?, kind: row.get(3)? }),
+            |row| Ok(Change {
+                id: row.get(0)?, court: row.get(1)?, number: row.get(2)?, kind: row.get(3)?,
+                before: row.get(4)?, after: row.get(5)?,
+            }),
         ).optional()?;
         let Some(change) = change else {
             return Ok(None);
@@ -504,11 +547,12 @@ async fn test_message(State(app): State<Arc<App>>) -> Reply<Response> {
     }
     let stored = telegram.clone();
     blocking(move || {
-        let cursor = stored.delivery()?.cursor;
+        let state = stored.delivery()?;
         stored.store.set_meta(
             DELIVERY,
             Delivery {
-                cursor,
+                cursor: state.cursor,
+                next_part: state.next_part,
                 ..Delivery::default()
             },
         )
@@ -569,9 +613,52 @@ mod tests {
         assert!(!valid_token("12345:token/escape?"));
     }
 
+    #[test]
+    fn renders_added_changed_and_cancelled_entries_and_splits_long_text() {
+        let mut change = Change {
+            id: 7,
+            court: "가상지법".into(),
+            number: "2026가단19".into(),
+            kind: "hearing_changed".into(),
+            before: "2026-12-10 10:00 변론 제1법정".into(),
+            after: "2026-12-17 14:00 변론 제2법정".into(),
+        };
+        assert!(change.message().ends_with(
+            "변경 전\n2026-12-10 10:00 변론 제1법정\n\n변경 후\n2026-12-17 14:00 변론 제2법정"
+        ));
+        change.kind = "hearing_cancelled".into();
+        change.after.clear();
+        assert!(change
+            .message()
+            .ends_with("\n\n2026-12-10 10:00 변론 제1법정"));
+        change.kind = "order".into();
+        change.before.clear();
+        change.after = format!("원고일부승\n{}", "법원😀".repeat(2300));
+        let message = change.message();
+        let parts = message_parts(&message);
+        assert!(parts.len() > 1);
+        assert!(parts
+            .iter()
+            .all(|part| part.encode_utf16().count() <= MESSAGE_LIMIT));
+        let joined = parts
+            .iter()
+            .map(|part| {
+                part.strip_prefix("사건 일정 관리 · 이어서\n")
+                    .unwrap_or(part)
+            })
+            .collect::<String>();
+        assert_eq!(joined, message);
+        assert!(joined.contains("원고일부승"));
+        let legacy: Delivery = serde_json::from_value(json!({
+            "cursor": 19, "retry_at": 0.0, "failures": 0, "last_error": "", "paused": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.cursor, 19);
+        assert!(legacy.next_part.is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sends_only_new_changes_and_respects_rate_limit_without_exposing_secrets() -> Result<()>
-    {
+    async fn sends_full_change_details_and_resumes_after_a_rate_limit() -> Result<()> {
         use axum::extract::Path;
         use tokio::net::TcpListener;
 
@@ -587,18 +674,18 @@ mod tests {
                 representative: None,
             }])?
             .remove(0);
-        let change = |kind| {
+        let change = |kind, before, after| {
             store.write(|db| {
                 db.execute(
                     "INSERT INTO case_changes(case_id,detected_at,kind,before_text,after_text)
-                VALUES(?1,?2,?3,'','서류 원문 가상내용')",
-                    params![&case, now(), kind],
+                VALUES(?1,?2,?3,?4,?5)",
+                    params![&case, now(), kind, before, after],
                 )?;
                 Ok(())
             })
         };
         let got = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let rate_limited = Arc::new(AtomicBool::new(true));
+        let rate_limited = Arc::new(AtomicBool::new(false));
         let mock = Router::new().route(
             "/{bot}/sendMessage",
             post({
@@ -630,7 +717,7 @@ mod tests {
         telegram.api_root = format!("http://{}", listener.local_addr()?);
         telegram.client = Client::builder().no_proxy().build()?;
         let server = tokio::spawn(async move { axum::serve(listener, mock).await });
-        change("order")?;
+        change("order", "", "발송 전에 확정된 가상 판결")?;
         telegram.connect(&Connection {
             token: TOKEN.into(),
             username: "fixture_bot".into(),
@@ -640,23 +727,42 @@ mod tests {
         assert!(!saved.contains(TOKEN));
         let cursor = telegram.delivery()?.cursor;
         assert!(telegram.next_change()?.is_none());
-        change("filing")?;
+        let detail = format!(
+            "2026-12-07 · 피고 준비서면 제출\n{}",
+            "가상내용😀".repeat(1000)
+        );
+        change("filing", "", &detail)?;
+        telegram.deliver().await?;
+        assert_eq!(got.lock().await.len(), 1);
+        assert_eq!(telegram.delivery()?.cursor, cursor);
+        assert!(telegram.delivery()?.next_part.is_some());
+        rate_limited.store(true, Ordering::SeqCst);
         telegram.deliver().await?;
         let mut delivery = telegram.delivery()?;
         assert_eq!(delivery.cursor, cursor);
+        assert!(delivery.next_part.is_some_and(|(_, index)| index == 1));
         assert!(!delivery.paused && delivery.retry_at > now());
         telegram.deliver().await?;
-        assert!(got.lock().await.is_empty());
+        assert_eq!(got.lock().await.len(), 1);
         delivery.retry_at = 0.0;
         store.set_meta(DELIVERY, delivery)?;
-        telegram.deliver().await?;
-        telegram.deliver().await?;
+        for _ in 0..4 {
+            telegram.deliver().await?;
+        }
         let sent = got.lock().await;
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["chat_id"], 19);
-        let text = sent[0]["text"].as_str().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|message| message["chat_id"] == 19));
+        let text = sent
+            .iter()
+            .map(|message| {
+                let text = message["text"].as_str().unwrap();
+                text.strip_prefix("사건 일정 관리 · 이어서\n")
+                    .unwrap_or(text)
+            })
+            .collect::<String>();
         assert!(text.contains("2026가단19") && text.contains("서류 제출"));
-        assert!(!text.contains("가상당사자") && !text.contains("가상내용"));
+        assert!(text.ends_with(&detail));
+        assert!(!text.contains("발송 전에 확정된 가상 판결"));
         assert!(telegram.delivery()?.cursor > cursor);
         assert!(telegram.delivery()?.last_error.is_empty());
         server.abort();

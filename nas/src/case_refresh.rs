@@ -51,6 +51,8 @@ impl RefreshPolicy {
 
 #[derive(Deserialize, Serialize)]
 struct Cursor {
+    #[serde(default)]
+    finished: bool,
     created: f64,
     id: String,
 }
@@ -145,22 +147,35 @@ fn latest_slot(at: f64, hours: &[u32]) -> Option<f64> {
     )
 }
 
-fn next_case(db: &Connection, cursor: Option<&Cursor>) -> Result<Option<(Cursor, f64)>> {
+fn next_case(
+    db: &Connection,
+    cursor: Option<&Cursor>,
+    sequential: bool,
+    at: f64,
+) -> Result<Option<(Cursor, f64)>> {
     Ok(db
         .query_row(
-            "SELECT created,id,lease_until FROM cases
-         WHERE active AND state!='other_counsel' AND (state!='done' OR next_check IS NOT NULL)
-           AND (?1 IS NULL OR (created,id)>(?1,?2))
-         ORDER BY created,id LIMIT 1",
+            "WITH eligible AS (
+               SELECT created,id,lease_until,(?3 AND state='done') AS finished
+               FROM cases WHERE active AND state!='other_counsel'
+                AND (state!='done' OR (next_check IS NOT NULL AND (NOT ?3 OR next_check<=?4)))
+             )
+             SELECT created,id,lease_until,finished FROM eligible
+             WHERE ?1 IS NULL OR (finished,created,id)>(?5,?1,?2)
+             ORDER BY finished,created,id LIMIT 1",
             params![
                 cursor.map(|position| position.created),
-                cursor.map(|position| position.id.as_str())
+                cursor.map(|position| position.id.as_str()),
+                sequential,
+                at,
+                sequential && cursor.is_some_and(|position| position.finished),
             ],
             |row| {
                 Ok((
                     Cursor {
                         created: row.get(0)?,
                         id: row.get(1)?,
+                        finished: row.get(3)?,
                     },
                     row.get(2)?,
                 ))
@@ -216,9 +231,9 @@ pub(super) fn claim_configured(
         RefreshPolicy::Default => return Ok(None),
     };
 
-    let mut candidate = next_case(db, state.cursor.as_ref())?;
+    let mut candidate = next_case(db, state.cursor.as_ref(), wraps, at)?;
     if candidate.is_none() && wraps && state.cursor.is_some() {
-        candidate = next_case(db, None)?;
+        candidate = next_case(db, None, wraps, at)?;
     }
     let Some((cursor, lease_until)) = candidate else {
         if !wraps {
@@ -359,6 +374,64 @@ mod tests {
         }
         store.set_refresh_policy(RefreshPolicy::Default, start + 730.0)?;
         assert!(store.claim_case(start + 730.0, &settings)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_checks_every_active_ongoing_case_before_due_judgments() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let at = 1_800_000_000.0;
+        let ids = tracked_cases(&store, at)?;
+        let followups = store.import(&[
+            CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026가단5".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            },
+            CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026가단6".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            },
+        ])?;
+        store.write(|db| {
+            db.execute(
+                "UPDATE cases SET state='awaiting_order',next_check=?1 WHERE id=?2",
+                params![at + 86400.0, ids[1]],
+            )?;
+            db.execute("UPDATE cases SET next_check=NULL WHERE id=?1", [&ids[2]])?;
+            db.execute(
+                "UPDATE cases SET state='done',next_check=?1,created=-2 WHERE id=?2",
+                params![at, followups[0]],
+            )?;
+            db.execute(
+                "UPDATE cases SET active=0,created=-1 WHERE id=?1",
+                [&followups[1]],
+            )?;
+            Ok(())
+        })?;
+        store.set_refresh_policy(
+            RefreshPolicy::Sequential {
+                minutes: 1,
+                seconds: Some(5),
+            },
+            at,
+        )?;
+
+        for (index, expected) in [&ids[0], &ids[1], &ids[2], &followups[0], &ids[0]]
+            .into_iter()
+            .enumerate()
+        {
+            let due = at + 5.0 * index as f64;
+            let job = store.claim_case(due, &settings)?.unwrap();
+            assert_eq!(&job.id, expected);
+            finish(&store, &job, due)?;
+            assert!(store.claim_case(due + 4.0, &settings)?.is_none());
+        }
         Ok(())
     }
 
