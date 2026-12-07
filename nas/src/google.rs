@@ -154,12 +154,12 @@ impl Google {
         crate::windows_secrets::encode(data)
     }
 
-    fn secret(&self, db: &Connection, key: &str) -> Result<Value> {
+    pub(crate) fn secret(&self, db: &Connection, key: &str) -> Result<Value> {
         let encoded: Option<String> = meta(db, key)?;
         encoded.map(|s| self.decode(&s)).unwrap_or(Ok(Value::Null))
     }
 
-    fn save(&self, db: &Connection, key: &str, data: &Value) -> Result<()> {
+    pub(crate) fn save(&self, db: &Connection, key: &str, data: &Value) -> Result<()> {
         set_meta(db, key, self.encrypt(data)?)
     }
 
