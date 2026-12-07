@@ -54,6 +54,9 @@ struct Cursor {
     #[serde(default)]
     finished: bool,
     created: f64,
+    // Keep the original timestamp even if the case is deleted before the next lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_bits: Option<u64>,
     id: String,
 }
 
@@ -162,19 +165,25 @@ fn next_case(
                 AND (state!='done' OR (next_check IS NOT NULL AND (NOT ?3 OR next_check<=?4)))
              )
              SELECT created,id,lease_until,finished FROM eligible
-             WHERE ?1 IS NULL OR (finished,created,id)>(?5,?1,?2)
+             WHERE ?1 IS NULL OR (finished,created,id)>(
+               ?5,COALESCE((SELECT created FROM cases WHERE id=?2),?1),?2
+             )
              ORDER BY finished,created,id LIMIT 1",
             params![
-                cursor.map(|position| position.created),
+                cursor.map(|position| position
+                    .created_bits
+                    .map_or(position.created, f64::from_bits)),
                 cursor.map(|position| position.id.as_str()),
                 sequential,
                 at,
                 sequential && cursor.is_some_and(|position| position.finished),
             ],
             |row| {
+                let created: f64 = row.get(0)?;
                 Ok((
                     Cursor {
-                        created: row.get(0)?,
+                        created,
+                        created_bits: Some(created.to_bits()),
                         id: row.get(1)?,
                         finished: row.get(3)?,
                     },
@@ -317,6 +326,56 @@ mod tests {
             )?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn fractional_registration_times_do_not_repeat_or_skip_cases() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let settings = Settings::from_env()?;
+        let start = stamp(Seoul.with_ymd_and_hms(2026, 12, 9, 8, 0, 0).unwrap());
+        // The old JSON reader rounded this timestamp down by one representable value.
+        let created = 1_796_687_640.000_002_1;
+        for (index, policy) in [
+            RefreshPolicy::Sequential {
+                minutes: 1,
+                seconds: Some(5),
+            },
+            RefreshPolicy::Scheduled { hours: vec![8] },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = folder.path().join(format!("cases-{index}.sqlite3"));
+            let store = Store::open(&path)?;
+            let mut ids = tracked_cases(&store, start)?;
+            ids.truncate(3);
+            ids.sort();
+            store.write(|db| {
+                for id in &ids {
+                    db.execute(
+                        "UPDATE cases SET created=?1 WHERE id=?2",
+                        params![created, id],
+                    )?;
+                }
+                Ok(())
+            })?;
+            store.set_refresh_policy(policy, start)?;
+            let first = store.claim_case(start, &settings)?.unwrap();
+            assert_eq!(first.id, ids[0]);
+            finish(&store, &first, start)?;
+            // Reopen with a cursor written in the old format.
+            let mut state: RefreshState = store.meta(KEY)?.unwrap();
+            state.cursor.as_mut().unwrap().created_bits = None;
+            store.set_meta(KEY, state)?;
+            let store = Store::open(&path)?;
+            let second = store.claim_case(start + 5.0, &settings)?.unwrap();
+            assert_eq!(second.id, ids[1]);
+            finish(&store, &second, start + 5.0)?;
+            store.delete(&ids[1..2])?;
+            let third = store.claim_case(start + 10.0, &settings)?.unwrap();
+            assert_eq!(third.id, ids[2]);
+        }
+        Ok(())
     }
 
     #[test]
