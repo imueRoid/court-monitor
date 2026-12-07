@@ -884,7 +884,10 @@ impl Store {
             }
             o.retain_judgment(&previous);
             let new_information = case_activity::record_changes(db, &job.id, &previous, &o, at)?;
-            let completed = format!("{} 정보 조회 완료(새 정보 {new_information}건)", job.number);
+            let mut completed = format!("{} 정보 조회 완료", job.number);
+            if new_information > 0 {
+                completed.push_str(&format!("(새 정보 {new_information}건)"));
+            }
             case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
             if state == "other_counsel" && o.warnings.is_empty() {
                 o.manual_progress_updates = manual_progress_updates(&previous, &o);
@@ -1991,7 +1994,7 @@ mod tests {
         store.complete(&job, found, at, &settings)?;
         assert_eq!(
             store.logs()?[0]["message"],
-            "2026가단105 정보 조회 완료(새 정보 0건) · 다른 대리인이 확인되어 자동 조회를 종료했습니다."
+            "2026가단105 정보 조회 완료 · 다른 대리인이 확인되어 자동 조회를 종료했습니다."
         );
         assert_eq!(store.detail_refresh(id)?.unwrap()["queued"], false);
         store.initialize_registered_counsel_checks(at + 1.0)?;
