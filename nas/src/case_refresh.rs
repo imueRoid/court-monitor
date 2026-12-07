@@ -158,6 +158,7 @@ fn next_case(
             "WITH eligible AS (
                SELECT created,id,lease_until,(?3 AND state='done') AS finished
                FROM cases WHERE active AND state!='other_counsel'
+                AND (NOT ?3 OR lease_until<=?4)
                 AND (state!='done' OR (next_check IS NOT NULL AND (NOT ?3 OR next_check<=?4)))
              )
              SELECT created,id,lease_until,finished FROM eligible
@@ -339,21 +340,19 @@ mod tests {
         let first = store.claim_case(start, &settings)?.unwrap();
         assert_eq!(first.id, ids[0]);
         let store = Store::open(&path)?;
-        assert!(store.claim_case(start + 599.0, &settings)?.is_none());
-        let retried = store.claim_case(start + 600.0, &settings)?.unwrap();
-        assert_eq!(retried.id, first.id);
-        assert_ne!(retried.lease, first.lease);
-        finish(&store, &retried, start + 630.0)?;
-        assert!(store.claim_case(start + 639.0, &settings)?.is_none());
+        let second = store.claim_case(start + 590.0, &settings)?.unwrap();
+        assert_eq!(second.id, ids[1]);
+        finish(&store, &second, start + 591.0)?;
+        assert!(store.claim_case(start + 603.0, &settings)?.is_none());
 
         store.write(|db| {
             db.execute(
                 "UPDATE cases SET manual=1,next_check=?1 WHERE id=?2",
-                params![start + 640.0, ids[3]],
+                params![start + 603.0, ids[3]],
             )?;
             Ok(())
         })?;
-        let requested = store.claim_case(start + 640.0, &settings)?.unwrap();
+        let requested = store.claim_case(start + 603.0, &settings)?.unwrap();
         assert_eq!(requested.id, ids[3]);
         let finalized = Observation {
             summary: [
@@ -364,16 +363,22 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        store.complete(&requested, finalized, start + 640.0, &settings)?;
-        assert!(store.claim_case(start + 642.0, &settings)?.is_none());
+        store.complete(&requested, finalized, start + 603.0, &settings)?;
 
-        for (index, time) in [(1, 643.0), (2, 676.0), (0, 709.0)] {
-            let job = store.claim_case(start + time, &settings)?.unwrap();
-            assert_eq!(job.id, ids[index]);
-            finish(&store, &job, start + time + 20.0)?;
-        }
-        store.set_refresh_policy(RefreshPolicy::Default, start + 730.0)?;
-        assert!(store.claim_case(start + 730.0, &settings)?.is_some());
+        let third = store.claim_case(start + 604.0, &settings)?.unwrap();
+        assert_eq!(third.id, ids[2]);
+        finish(&store, &third, start + 610.0)?;
+        assert!(store.claim_case(start + 622.0, &settings)?.is_none());
+
+        let retried = store.claim_case(start + 623.0, &settings)?.unwrap();
+        assert_eq!(retried.id, first.id);
+        assert_ne!(retried.lease, first.lease);
+        finish(&store, &retried, start + 630.0)?;
+        let wrapped = store.claim_case(start + 643.0, &settings)?.unwrap();
+        assert_eq!(wrapped.id, ids[1]);
+        finish(&store, &wrapped, start + 650.0)?;
+        store.set_refresh_policy(RefreshPolicy::Default, start + 660.0)?;
+        assert!(store.claim_case(start + 660.0, &settings)?.is_some());
         Ok(())
     }
 

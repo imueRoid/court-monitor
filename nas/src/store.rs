@@ -185,8 +185,8 @@ fn lease_case(db: &Connection, id: String, at: f64) -> Result<CaseJob> {
     let tracked_party = represented_party(db, &id, &party)?;
     let lease = hex::encode(random::<16>()?);
     db.execute(
-        "UPDATE cases SET manual=0,lease_until=?1,lease_token=?2 WHERE id=?3",
-        params![at + 600.0, lease, id],
+        "UPDATE cases SET manual=0,last_attempt=?1,lease_until=?2,lease_token=?3 WHERE id=?4",
+        params![at, at + 600.0, lease, id],
     )?;
     Ok(CaseJob {
         id,
@@ -214,6 +214,10 @@ impl Store {
             let has_column = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='detail_refresh_at')", [], |r| r.get::<_, bool>(0))?;
             if !has_column {
                 db.execute("ALTER TABLE cases ADD COLUMN detail_refresh_at REAL NOT NULL DEFAULT 0", [])?;
+            }
+            let has_attempt = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='last_attempt')", [], |r| r.get::<_, bool>(0))?;
+            if !has_attempt {
+                db.execute("ALTER TABLE cases ADD COLUMN last_attempt REAL", [])?;
             }
             let has_representative = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name='representative')", [], |r| r.get::<_, bool>(0))?;
             if !has_representative {
@@ -346,7 +350,7 @@ impl Store {
                 db.execute(
                     "UPDATE cases SET court=?1,case_number=?2,party=?3,representative=?4,
                         state=CASE WHEN state='other_counsel' THEN state ELSE 'pending' END,
-                        snapshot='{}',last_checked=NULL,last_error='',failures=0,
+                        snapshot='{}',last_checked=NULL,last_attempt=NULL,last_error='',failures=0,
                         verdict_day='',verdict_count=0,verdict_count_day='',detail_refresh_at=0,
                         higher_case_origin=CASE WHEN ?5 THEN '' ELSE higher_case_origin END,
                         manual=1,next_check=?6,lease_until=0,lease_token='' WHERE id=?7",
@@ -593,7 +597,8 @@ impl Store {
                 "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":state,
                 "higher_case_origin":row.get::<_,String>("higher_case_origin")?,
                 "counterclaims":serde_json::from_str::<Vec<String>>(&row.get::<_, String>("counterclaims")?)?,
-                "last_checked":row.get::<_,Option<f64>>("last_checked")?,"next_check":row.get::<_,Option<f64>>("next_check")?,
+                "last_checked":row.get::<_,Option<f64>>("last_checked")?,"last_attempt":row.get::<_,Option<f64>>("last_attempt")?,
+                "next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
                 "calendar_error":row.get::<_,String>("calendar_error")?,"observed":observed,"case_category":case_category,
@@ -920,7 +925,8 @@ impl Store {
                     due = regular;
                 }
             }
-            let due = (manual || state != "done" || !Observation::read(&snapshot)?.finalized()).then_some(due.min(regular));
+            let finalized = state == "done" && Observation::read(&snapshot).is_ok_and(|observed| observed.finalized());
+            let due = (manual || !finalized).then_some(due.min(regular));
             db.execute("UPDATE cases SET last_error=?1,failures=?2,next_check=?3,verdict_count=?4,verdict_count_day=?5,
                 lease_until=0,lease_token='' WHERE id=?6", params![message,failures.saturating_add(1),due,count,count_day,job.id])?;
             log(db,&job.id,at,"error",&message)

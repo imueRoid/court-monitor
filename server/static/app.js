@@ -272,7 +272,10 @@ function renderCases(){
     if(row.last_error)status.append(node("div","조회 오류 · 상세 확인","error"));
     const hearing=row.next_hearing;
     const day=node("td",hearing?hearingText(hearing):"확인된 차회 기일 없음");
-    const checked=node("td",fmt(row.last_checked));
+    const checked=node("td",row.last_checked ? `성공 ${fmt(row.last_checked)}` : "성공 기록 없음");
+    if (row.last_attempt > (row.last_checked || 0)) {
+      checked.append(node("div", `시도 ${fmt(row.last_attempt)}`, "muted"));
+    }
     let next = fmt(row.next_check);
     if (row.state === "other_counsel") next = "조회 종료";
     else if (!row.active) next = "일시중지";
@@ -362,7 +365,8 @@ function renderDetail(row) {
   const stage = judgmentStage(row);
   const pending = stage === "decided" && row.refresh_pending ? " · 상소·확정 정보 조회 중" : "";
   const service = row.observed?.awaiting_judgment_service ? " · 판결문 송달 확인 중" : "";
-  $("detail-time").textContent = `최근 확인 ${fmt(row.last_checked)}${pending}${service}`;
+  const attempt = row.last_attempt > (row.last_checked || 0) ? ` · 최근 시도 ${fmt(row.last_attempt)}` : "";
+  $("detail-time").textContent = `최근 조회 성공 ${fmt(row.last_checked)}${attempt}${pending}${service}`;
   const detail = $("detail");
   detail.replaceChildren(node("dt", "사건 종류"), node("dd", row.case_category || "확인되지 않음"));
   if (row.higher_case_origin) {
