@@ -145,3 +145,10 @@
 #refresh-mode{display:block;font:inherit;width:100%;margin-top:8px;padding:11px 12px;color:#152d3a;background:#fff;border:1px solid #bfcdd3;border-radius:6px}
 #refresh-schedule-status:empty{margin:0}
 @media(max-width:540px){#refresh-schedule-form label{flex-basis:100%}#refresh-schedule-form input,#refresh-mode{font-size:16px}}
+
+.telegram-form{grid-template-columns:minmax(0,32rem) auto;justify-content:start;margin-top:12px}
+#telegram-card .actions{flex-wrap:wrap}
+#telegram-guide{line-height:1.65}
+#telegram-guide ol{padding-inline-start:24px}
+#telegram-guide li+li{margin-top:10px}
+@media(max-width:540px){.telegram-form{grid-template-columns:1fr;justify-content:stretch}}

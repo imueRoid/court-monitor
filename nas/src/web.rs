@@ -45,11 +45,15 @@ use tokio::{
 #[cfg(windows)]
 use crate::windows_update::{Release, Updates};
 
+#[path = "telegram.rs"]
+mod telegram;
+
 pub struct App {
     pub settings: Arc<Settings>,
     pub auth: Arc<Auth>,
     pub store: Store,
     pub google: Arc<Google>,
+    telegram: Arc<telegram::Telegram>,
     pub journal: Journal,
     pub build: Value,
     database_health: watch::Receiver<(Instant, bool)>,
@@ -378,6 +382,7 @@ pub async fn run_listener(
     store.initialize_mediation_checks(crate::store::now(), &settings)?;
     let auth = Arc::new(Auth::new(store.clone(), &settings)?);
     let google = Arc::new(Google::new(store.clone(), settings.clone())?);
+    let telegram = Arc::new(telegram::Telegram::new(store.clone(), google.clone())?);
     let broker_cleanup = google.broker_enabled().then(|| {
         let google = google.clone();
         tokio::spawn(async move { google.clean_broker_results().await })
@@ -397,6 +402,7 @@ pub async fn run_listener(
         settings: settings.clone(),
         auth,
         google: google.clone(),
+        telegram: telegram.clone(),
         journal: journal.clone(),
         database_health: last_database_check,
         build,
@@ -419,6 +425,7 @@ pub async fn run_listener(
     let updates = get(check).post(apply);
     let protected = api::protected()
         .route("/api/update", updates)
+        .merge(telegram::routes())
         .route_layer(middleware::from_fn_with_state(app.clone(), api::authorize));
     let router = Router::new()
         .route("/static/{file}", get(static_file))
@@ -465,6 +472,8 @@ pub async fn run_listener(
     ));
     let mut court = tokio::spawn(worker::court(store, settings, journal.clone()));
     let mut calendar = tokio::spawn(worker::calendar(google, journal.clone()));
+    let telegram_journal = journal.clone();
+    let notifications = tokio::spawn(async move { telegram.run(telegram_journal).await });
     let mut restart = false;
     let result = tokio::select! {
         result=&mut server=>unexpected_exit(
@@ -483,6 +492,7 @@ pub async fn run_listener(
     }
     court.abort();
     calendar.abort();
+    notifications.abort();
     if !server.is_finished() {
         shutdown.send_replace(true);
         if timeout(Duration::from_secs(10), &mut server).await.is_err() {
