@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY, court TEXT NOT NULL, case_number TEXT NOT NULL, party TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'pending',
-    snapshot TEXT NOT NULL DEFAULT '{}', last_checked REAL, next_check REAL,
+    snapshot TEXT NOT NULL DEFAULT '{}', last_checked REAL, last_attempt REAL, next_check REAL,
     last_error TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
     verdict_day TEXT NOT NULL DEFAULT '', verdict_count INTEGER NOT NULL DEFAULT 0,
     verdict_count_day TEXT NOT NULL DEFAULT '', manual INTEGER NOT NULL DEFAULT 0,

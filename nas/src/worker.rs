@@ -2,8 +2,9 @@ use crate::{
     config::Settings,
     court::Court,
     diagnostics::{error_kind, Journal, Source},
+    domain::Observation,
     google::Google,
-    store::{now, Store},
+    store::{now, CaseJob, Store},
 };
 use anyhow::Result;
 use std::{
@@ -68,11 +69,26 @@ impl Worker {
         }
         let store = self.store.clone();
         let settings = self.settings.clone();
-        spawn_blocking(move || match result {
-            Ok(observed) => store.complete(&job, observed, at, &settings),
-            Err(error) => store.fail_case(&job, &error.to_string(), at, &settings),
-        })
-        .await?
+        spawn_blocking(move || save_lookup(&store, &job, result, at, &settings)).await?
+    }
+}
+
+fn save_lookup(
+    store: &Store,
+    job: &CaseJob,
+    result: Result<Observation>,
+    at: f64,
+    settings: &Settings,
+) -> Result<()> {
+    match result {
+        Ok(observed) => store
+            .complete(job, observed, at, settings)
+            .or_else(|error| {
+                let message = format!("조회 결과 저장 실패 · {}", error_kind(&error));
+                store.fail_case(job, &message, at, settings)?;
+                Err(error)
+            }),
+        Err(error) => store.fail_case(job, &error.to_string(), at, settings),
     }
 }
 
@@ -119,5 +135,65 @@ pub async fn calendar(google: Arc<Google>, journal: Journal) {
             report(&journal, "Calendar worker error", &error, &mut last_error);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CaseInput, CaseScope, RefreshPolicy};
+
+    #[test]
+    fn store_error_records_the_attempt_and_releases_the_sequential_queue() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let cases = store.import(&[1, 2].map(|number| CaseInput {
+            court: "가상법원".into(),
+            case_number: format!("2026가단{number}"),
+            party: "가상당사자".into(),
+            representative: None,
+        }))?;
+        let at = now();
+        let last_success = at - 3600.0;
+        store.write(|db| {
+            db.execute(
+                "UPDATE cases SET created=1,last_checked=?1 WHERE id=?2",
+                rusqlite::params![last_success, cases[0]],
+            )?;
+            db.execute("UPDATE cases SET created=2 WHERE id=?1", [&cases[1]])?;
+            db.execute_batch(
+                "CREATE TRIGGER rejected_lookup BEFORE UPDATE OF last_checked ON cases
+                BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )?;
+            Ok(())
+        })?;
+        store.set_refresh_policy(
+            RefreshPolicy::Sequential {
+                minutes: 1,
+                seconds: Some(1),
+            },
+            at,
+        )?;
+        let first = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(first.id, cases[0]);
+        assert!(save_lookup(&store, &first, Ok(Observation::default()), at, &settings).is_err());
+        let rows = store.page("", 1, 10, CaseScope::Ongoing, settings.timezone, false)?;
+        let failed = rows["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == cases[0])
+            .unwrap();
+        assert_eq!(failed["last_checked"], last_success);
+        assert_eq!(failed["last_attempt"], at);
+        assert!(failed["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("조회 결과 저장 실패"));
+        assert_eq!(failed["refresh_pending"], false);
+        let second = store.claim_case(now() + 2.0, &settings)?.unwrap();
+        assert_eq!(second.id, cases[1]);
+        Ok(())
     }
 }
