@@ -1751,7 +1751,15 @@ mod tests {
         };
         store.complete(&lookup, transfer.clone(), at, &settings)?;
         store.refresh(parent)?;
-        let next = store.claim_case(now().max(at), &settings)?.unwrap();
+        // Keep the parent's repeat check before the child's first check on the test clock.
+        store.write(|db| {
+            db.execute(
+                "UPDATE cases SET next_check=?1 WHERE id=?2",
+                params![at - 1.0, parent],
+            )?;
+            Ok(())
+        })?;
+        let next = store.claim_case(at, &settings)?.unwrap();
         assert_eq!(&next.id, parent);
         store.complete(&next, transfer, at, &settings)?;
         let lookup = store.claim_case(at, &settings)?.unwrap();
