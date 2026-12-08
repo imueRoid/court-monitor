@@ -63,6 +63,7 @@ struct Change {
     id: i64,
     court: String,
     number: String,
+    party: String,
     kind: String,
     before: String,
     after: String,
@@ -175,7 +176,11 @@ impl Change {
             "finality" => "확정 정보 확인",
             _ => "진행 정보 변경",
         };
-        let heading = format!("사건 일정 관리 · {label}\n{} {}", self.court, self.number);
+        let mut heading = format!("사건 일정 관리 · {label}\n{} {}", self.court, self.number);
+        let party = self.party.trim();
+        if !party.is_empty() {
+            heading.push_str(&format!("({party})"));
+        }
         match (self.before.as_str(), self.after.as_str()) {
             ("", "") => heading,
             ("", after) => format!("{heading}\n\n{after}"),
@@ -353,13 +358,14 @@ impl Telegram {
             return Ok(None);
         }
         let change = db.query_row(
-            "SELECT x.id,c.court,c.case_number,x.kind,x.before_text,x.after_text\n             FROM case_changes x JOIN cases c ON c.id=x.case_id
+            "SELECT x.id,c.court,c.case_number,c.party,x.kind,x.before_text,x.after_text
+             FROM case_changes x JOIN cases c ON c.id=x.case_id
              WHERE x.id>?1 AND x.detected_at>=COALESCE((SELECT MAX(edited_at) FROM case_edit_history WHERE case_id=c.id),0)
              ORDER BY x.id LIMIT 1",
             [state.cursor],
             |row| Ok(Change {
-                id: row.get(0)?, court: row.get(1)?, number: row.get(2)?, kind: row.get(3)?,
-                before: row.get(4)?, after: row.get(5)?,
+                id: row.get(0)?, court: row.get(1)?, number: row.get(2)?, party: row.get(3)?,
+                kind: row.get(4)?, before: row.get(5)?, after: row.get(6)?,
             }),
         ).optional()?;
         let Some(change) = change else {
@@ -619,6 +625,7 @@ mod tests {
             id: 7,
             court: "가상지법".into(),
             number: "2026가단19".into(),
+            party: "가상당사자".into(),
             kind: "hearing_changed".into(),
             before: "2026-12-10 10:00 변론 제1법정".into(),
             after: "2026-12-17 14:00 변론 제2법정".into(),
@@ -635,6 +642,8 @@ mod tests {
         change.before.clear();
         change.after = format!("원고일부승\n{}", "법원😀".repeat(2300));
         let message = change.message();
+        assert!(message
+            .starts_with("사건 일정 관리 · 판결 주문 확인\n가상지법 2026가단19(가상당사자)\n\n"));
         let parts = message_parts(&message);
         assert!(parts.len() > 1);
         assert!(parts
@@ -666,20 +675,26 @@ mod tests {
         let store = Store::open(&folder.path().join("cases.sqlite3"))?;
         let vault = Arc::new(Google::new(store.clone(), Arc::new(Settings::from_env()?))?);
         let mut telegram = Telegram::new(store.clone(), vault)?;
-        let case = store
-            .import(&[CaseInput {
+        let cases = store.import(&[
+            CaseInput {
                 court: "가상지법".into(),
                 case_number: "2026가단19".into(),
                 party: "가상당사자".into(),
                 representative: None,
-            }])?
-            .remove(0);
-        let change = |kind, before, after| {
+            },
+            CaseInput {
+                court: "가상지법".into(),
+                case_number: "2026가단19".into(),
+                party: "다른당사자".into(),
+                representative: None,
+            },
+        ])?;
+        let change = |case: &str, kind, before, after| {
             store.write(|db| {
                 db.execute(
                     "INSERT INTO case_changes(case_id,detected_at,kind,before_text,after_text)
                 VALUES(?1,?2,?3,?4,?5)",
-                    params![&case, now(), kind, before, after],
+                    params![case, now(), kind, before, after],
                 )?;
                 Ok(())
             })
@@ -717,7 +732,7 @@ mod tests {
         telegram.api_root = format!("http://{}", listener.local_addr()?);
         telegram.client = Client::builder().no_proxy().build()?;
         let server = tokio::spawn(async move { axum::serve(listener, mock).await });
-        change("order", "", "발송 전에 확정된 가상 판결")?;
+        change(&cases[0], "order", "", "발송 전에 확정된 가상 판결")?;
         telegram.connect(&Connection {
             token: TOKEN.into(),
             username: "fixture_bot".into(),
@@ -731,7 +746,8 @@ mod tests {
             "2026-12-07 · 피고 준비서면 제출\n{}",
             "가상내용😀".repeat(1000)
         );
-        change("filing", "", &detail)?;
+        change(&cases[0], "filing", "", &detail)?;
+        change(&cases[1], "order", "", "가상 판결 주문")?;
         telegram.deliver().await?;
         assert_eq!(got.lock().await.len(), 1);
         assert_eq!(telegram.delivery()?.cursor, cursor);
@@ -750,9 +766,9 @@ mod tests {
             telegram.deliver().await?;
         }
         let sent = got.lock().await;
-        assert_eq!(sent.len(), 2);
+        assert_eq!(sent.len(), 3);
         assert!(sent.iter().all(|message| message["chat_id"] == 19));
-        let text = sent
+        let text = sent[..2]
             .iter()
             .map(|message| {
                 let text = message["text"].as_str().unwrap();
@@ -760,9 +776,13 @@ mod tests {
                     .unwrap_or(text)
             })
             .collect::<String>();
-        assert!(text.contains("2026가단19") && text.contains("서류 제출"));
+        assert!(text.starts_with("사건 일정 관리 · 서류 제출\n가상지법 2026가단19(가상당사자)\n\n"));
         assert!(text.ends_with(&detail));
         assert!(!text.contains("발송 전에 확정된 가상 판결"));
+        assert_eq!(
+            sent[2]["text"],
+            "사건 일정 관리 · 판결 주문 확인\n가상지법 2026가단19(다른당사자)\n\n가상 판결 주문"
+        );
         assert!(telegram.delivery()?.cursor > cursor);
         assert!(telegram.delivery()?.last_error.is_empty());
         server.abort();
