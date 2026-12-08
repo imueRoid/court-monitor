@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS case_links (
     child_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
     PRIMARY KEY(parent_id, child_id), CHECK(parent_id != child_id));
 CREATE INDEX IF NOT EXISTS case_links_child ON case_links(child_id);
+CREATE VIEW IF NOT EXISTS lower_instance_cases AS
+    SELECT c.id FROM cases c
+    WHERE EXISTS (
+        SELECT 1 FROM case_links link JOIN cases child ON child.id=link.child_id
+        WHERE link.parent_id=c.id AND NOT case_is_mediation(child.case_number)
+    ) OR json_array_length(CASE WHEN json_valid(c.snapshot) THEN c.snapshot ELSE '{}' END, '$.higher_cases')>0;
 CREATE TABLE IF NOT EXISTS case_counterclaims (
     case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
     court TEXT NOT NULL, main_number TEXT NOT NULL, counterclaim_number TEXT NOT NULL,
