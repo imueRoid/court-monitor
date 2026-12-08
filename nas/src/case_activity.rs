@@ -226,8 +226,18 @@ pub(super) fn record_changes(
         if before == after
             || !meaningful(after)
             || kind == "order" && !observed.order()
-            || kind == "finality" && !observed.finalized()
             || kind == "appeal" && after == NO_APPEAL && !meaningful(before)
+        {
+            continue;
+        }
+        if kind == "finality"
+            && (!observed.finalized()
+                || !observed.higher_cases.is_empty()
+                || db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM lower_instance_cases WHERE id=?1)",
+                    [case_id],
+                    |row| row.get::<_, bool>(0),
+                )?)
         {
             continue;
         }
@@ -282,6 +292,7 @@ fn changes(db: &Connection, filter: ChangeFilter, before: Option<i64>) -> Result
         "SELECT c.id,c.court,c.case_number,c.party,c.snapshot,c.state,x.id AS change_id,
           x.detected_at,x.kind,x.before_text,x.after_text
          FROM case_changes x JOIN cases c ON c.id=x.case_id WHERE x.id<?1
+         AND (x.kind!='finality' OR NOT EXISTS(SELECT 1 FROM lower_instance_cases WHERE id=c.id))
          AND x.detected_at>=COALESCE((SELECT MAX(edited_at) FROM case_edit_history WHERE case_id=c.id),0) AND
          (?2 IS NULL OR (?2='hearing' AND x.kind LIKE 'hearing_%') OR x.kind=?2
           OR (?2='result' AND x.kind IN ('order','appeal','appeal_case','finality')))
@@ -590,6 +601,7 @@ fn case_chain(db: &Connection, id: &str, zone: Tz) -> Result<Value> {
            UNION SELECT child_id FROM case_links JOIN chain ON parent_id=chain.id
            UNION SELECT parent_id FROM case_links JOIN chain ON child_id=chain.id
          ) SELECT c.id,c.court,c.case_number,c.party,c.snapshot,c.state,c.higher_case_origin,
+           EXISTS(SELECT 1 FROM lower_instance_cases WHERE id=c.id) AS lower_instance,
            COALESCE((SELECT json_group_array(l.parent_id) FROM case_links l WHERE l.child_id=c.id),'[]') AS parents
          FROM cases c JOIN chain ON c.id=chain.id ORDER BY c.created,c.id",
     )?;
@@ -599,11 +611,12 @@ fn case_chain(db: &Connection, id: &str, zone: Tz) -> Result<Value> {
     while let Some(row) = rows.next()? {
         let (case, observed) = case_ref(row)?;
         let state: String = row.get("state")?;
+        let show_finality = observed.finalized() && !row.get::<_, bool>("lower_instance")?;
         let parents: Vec<String> = serde_json::from_str(&row.get::<_, String>("parents")?)?;
         cases.push(json!({"case":case,"current":case.id==id,"parents":parents,"mediation":crate::court::mediation_number(&case.number),
             "origin":row.get::<_,String>("higher_case_origin")?,
             "state":state,"order":observed.order().then(|| observed.text("판결 주문")),
-            "finality":observed.finalized().then(|| day(observed.text("확정 여부"))),
+            "finality":show_finality.then(|| day(observed.text("확정 여부"))),
             "next_hearing":observed.next(moment)}));
     }
     Ok(json!(cases))
@@ -691,6 +704,69 @@ mod tests {
             party: "가상의뢰인".into(),
             representative: None,
         }
+    }
+
+    #[test]
+    fn reports_finality_from_the_highest_linked_instance() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("cases.sqlite3"))?;
+        let ids = store.import(&[
+            record("가상지법", "2026가단1"),
+            record("가상고법", "2026나2"),
+            record("대법원", "2026다3"),
+            record("가상지법", "2026가단4"),
+            record("가상지법", "2026머5"),
+        ])?;
+        let at = 1_796_000_000.0;
+        let previous = Observation::default();
+        let finality = Observation {
+            summary: [("확정 여부".into(), "확정됨 (2026.11.29)".into())].into(),
+            ..Default::default()
+        };
+        store.write(|db| {
+            // Older app versions could queue a lower court notification before the link was known.
+            assert_eq!(record_changes(db, &ids[0], &previous, &finality, at)?, 1);
+            let transferred = Observation {
+                higher_cases: [crate::domain::CaseReference {
+                    court: "대법원".into(),
+                    number: "2026다3".into(),
+                }]
+                .into(),
+                ..finality.clone()
+            };
+            assert_eq!(record_changes(db, &ids[1], &previous, &transferred, at)?, 0);
+            for (parent, child) in [(0, 1), (1, 2), (3, 4)] {
+                db.execute(
+                    "INSERT INTO case_links VALUES (?1,?2)",
+                    params![ids[parent], ids[child]],
+                )?;
+            }
+            assert_eq!(record_changes(db, &ids[1], &previous, &finality, at)?, 0);
+            for id in &ids[2..4] {
+                assert_eq!(record_changes(db, id, &previous, &finality, at)?, 1);
+            }
+            for id in &ids[..4] {
+                db.execute(
+                    "UPDATE cases SET snapshot=?1 WHERE id=?2",
+                    params![serde_json::to_string(&finality)?, id],
+                )?;
+            }
+            Ok(())
+        })?;
+        let changes = store.case_changes(ChangeFilter::Result, None)?;
+        let records = changes["items"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["case"]["number"], "2026가단4");
+        assert_eq!(records[1]["case"]["number"], "2026다3");
+        let workspace = store.case_workspace(&ids[0], Seoul)?.unwrap();
+        for entry in workspace["chain"].as_array().unwrap() {
+            if entry["case"]["id"] == ids[2] {
+                assert_eq!(entry["finality"], "2026-11-29");
+            } else {
+                assert!(entry["finality"].is_null());
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -361,6 +361,7 @@ impl Telegram {
             "SELECT x.id,c.court,c.case_number,c.party,x.kind,x.before_text,x.after_text
              FROM case_changes x JOIN cases c ON c.id=x.case_id
              WHERE x.id>?1 AND x.detected_at>=COALESCE((SELECT MAX(edited_at) FROM case_edit_history WHERE case_id=c.id),0)
+             AND (x.kind!='finality' OR NOT EXISTS(SELECT 1 FROM lower_instance_cases WHERE id=c.id))
              ORDER BY x.id LIMIT 1",
             [state.cursor],
             |row| Ok(Change {
@@ -688,6 +689,12 @@ mod tests {
                 party: "다른당사자".into(),
                 representative: None,
             },
+            CaseInput {
+                court: "가상고법".into(),
+                case_number: "2026나20".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            },
         ])?;
         let change = |case: &str, kind, before, after| {
             store.write(|db| {
@@ -748,6 +755,15 @@ mod tests {
         );
         change(&cases[0], "filing", "", &detail)?;
         change(&cases[1], "order", "", "가상 판결 주문")?;
+        change(&cases[0], "finality", "", "확정됨 (2026.12.01)")?;
+        store.write(|db| {
+            db.execute(
+                "INSERT INTO case_links VALUES (?1,?2)",
+                params![cases[0], cases[2]],
+            )?;
+            Ok(())
+        })?;
+        change(&cases[2], "finality", "", "확정됨 (2026.12.07)")?;
         telegram.deliver().await?;
         assert_eq!(got.lock().await.len(), 1);
         assert_eq!(telegram.delivery()?.cursor, cursor);
@@ -766,7 +782,7 @@ mod tests {
             telegram.deliver().await?;
         }
         let sent = got.lock().await;
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 4);
         assert!(sent.iter().all(|message| message["chat_id"] == 19));
         let text = sent[..2]
             .iter()
@@ -782,6 +798,10 @@ mod tests {
         assert_eq!(
             sent[2]["text"],
             "사건 일정 관리 · 판결 주문 확인\n가상지법 2026가단19(다른당사자)\n\n가상 판결 주문"
+        );
+        assert_eq!(
+            sent[3]["text"],
+            "사건 일정 관리 · 확정 정보 확인\n가상고법 2026나20(가상당사자)\n\n확정됨 (2026.12.07)"
         );
         assert!(telegram.delivery()?.cursor > cursor);
         assert!(telegram.delivery()?.last_error.is_empty());

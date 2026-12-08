@@ -259,6 +259,12 @@ impl Store {
         let db = Connection::open(&self.path)?;
         db.busy_timeout(Duration::from_secs(15))?;
         db.pragma_update(None, "foreign_keys", true)?;
+        db.create_scalar_function(
+            "case_is_mediation",
+            1,
+            FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| Ok(crate::court::mediation_number(&ctx.get::<String>(0)?)),
+        )?;
         Ok(db)
     }
 
