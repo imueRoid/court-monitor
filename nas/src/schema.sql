@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS events (
     synced_hash TEXT NOT NULL DEFAULT '', synced_at REAL, next_sync REAL NOT NULL,
     last_error TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
     lease_until REAL NOT NULL DEFAULT 0, lease_token TEXT NOT NULL DEFAULT '', reminder_source TEXT NOT NULL DEFAULT '',
-    held INTEGER NOT NULL DEFAULT 0,
+    held INTEGER NOT NULL DEFAULT 0, delete_calendar TEXT NOT NULL DEFAULT '',
     UNIQUE(case_id, signature));
 CREATE TABLE IF NOT EXISTS case_edit_history (
     case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,

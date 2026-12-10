@@ -381,6 +381,7 @@ pub async fn run_listener(
     store.initialize_registered_counsel_checks(crate::store::now())?;
     store.initialize_mediation_checks(crate::store::now(), &settings)?;
     store.clear_finalized_automatic_checks()?;
+    store.reconcile_saved_calendar_cancellations(crate::store::now())?;
     let auth = Arc::new(Auth::new(store.clone(), &settings)?);
     let google = Arc::new(Google::new(store.clone(), settings.clone())?);
     let telegram = Arc::new(telegram::Telegram::new(store.clone(), google.clone())?);

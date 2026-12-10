@@ -43,7 +43,12 @@ pub fn no_hearing_judgment_cancelled(text: &str) -> bool {
 }
 
 pub fn hearing_result_cancelled(text: &str) -> bool {
-    no_hearing_judgment_cancelled(text) || terminal_result(text).is_none() && cancelled(text)
+    no_hearing_judgment_cancelled(text)
+        || terminal_result(text).is_none()
+            && cancelled(text)
+            && !["신청", "통지서", "제출", "접수"]
+                .iter()
+                .any(|word| text.contains(word))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -81,6 +86,16 @@ impl Hearing {
 pub struct Cancelled {
     pub day: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clock: String,
+}
+
+impl Cancelled {
+    pub fn matches(&self, hearing: &Hearing) -> bool {
+        self.day == hearing.day
+            && self.kind == hearing.kind
+            && (self.clock.is_empty() || hearing.clock.is_empty() || self.clock == hearing.clock)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -245,8 +260,25 @@ impl Observation {
             .is_subset(&self.cancelled_verdict_days)
             || self.no_hearing_cancelled_through < previous.no_hearing_cancelled_through
         {
-            self.cancelled_verdict_days
-                .extend(previous.cancelled_verdict_days.iter().cloned());
+            self.cancelled_verdict_days.extend(
+                previous
+                    .cancelled_verdict_days
+                    .iter()
+                    .filter(|date| {
+                        !self.hearings.iter().any(|hearing| {
+                            hearing.kind == "선고"
+                                && &hearing.day == *date
+                                && !hearing.clock.is_empty()
+                                && previous.cancelled_hearings.iter().any(|change| {
+                                    change.kind == "선고"
+                                        && change.day == hearing.day
+                                        && !change.clock.is_empty()
+                                        && change.clock != hearing.clock
+                                })
+                        })
+                    })
+                    .cloned(),
+            );
             if self.no_hearing_cancelled_through < previous.no_hearing_cancelled_through {
                 self.no_hearing_cancelled_through
                     .clone_from(&previous.no_hearing_cancelled_through);
@@ -301,21 +333,28 @@ impl Observation {
                 self.cancelled_hearings.insert(Cancelled {
                     day: hearing.day.clone(),
                     kind: hearing.kind.clone(),
+                    clock: hearing.clock.clone(),
                 });
             }
         }
+        self.hearings.retain(|h| {
+            !self
+                .cancelled_hearings
+                .iter()
+                .any(|cancelled| cancelled.matches(h))
+        });
         self.cancelled_verdict_days.extend(
             self.cancelled_hearings
                 .iter()
-                .filter(|h| h.kind == "선고")
-                .map(|h| h.day.clone()),
+                .filter(|cancelled| {
+                    cancelled.kind == "선고"
+                        && !self
+                            .hearings
+                            .iter()
+                            .any(|hearing| hearing.kind == "선고" && hearing.day == cancelled.day)
+                })
+                .map(|cancelled| cancelled.day.clone()),
         );
-        self.hearings.retain(|h| {
-            !self.cancelled_hearings.contains(&Cancelled {
-                day: h.day.clone(),
-                kind: h.kind.clone(),
-            })
-        });
         let actual = day(self.text("선고일자"));
         if !self.no_hearing_cancelled_through.is_empty()
             && actual <= self.no_hearing_cancelled_through
@@ -416,6 +455,7 @@ impl Observation {
         self.cancelled_hearings.insert(Cancelled {
             day: at.clone(),
             kind: "선고".into(),
+            clock: String::new(),
         });
         self.cancelled_verdict_days.insert(at);
     }

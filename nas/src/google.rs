@@ -595,7 +595,7 @@ impl Google {
         let Some((target, key, event)) = block_in_place(|| self.claim_sync())? else {
             return Ok(false);
         };
-        let result = self.upsert(&target, &event, key).await;
+        let result = self.sync_event(&target, &event, key).await;
         block_in_place(|| self.finish_sync(&event, result))?;
         Ok(true)
     }
@@ -644,12 +644,45 @@ impl Google {
         }
     }
 
-    async fn upsert(
+    async fn sync_event(
         &self,
         target: &str,
         event: &Event,
         key: Option<&str>,
     ) -> Result<Option<(StatusCode, u32)>> {
+        let deleting = !event.delete_calendar.is_empty();
+        let response = if deleting {
+            let mut url = calendar_url(
+                &self.calendars_endpoint,
+                Some(&event.delete_calendar),
+                Some(Some(&event.id)),
+            )?;
+            url.query_pairs_mut().append_pair("sendUpdates", "none");
+            self.send(Method::DELETE, url, None, key).await?
+        } else {
+            self.upsert(target, event, key).await?
+        };
+        let status = response.status();
+        if status.is_success()
+            || deleting && matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
+        {
+            return Ok(None);
+        }
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Ok(Some((status, retry)))
+    }
+
+    async fn upsert(
+        &self,
+        target: &str,
+        event: &Event,
+        key: Option<&str>,
+    ) -> Result<reqwest::Response> {
         let mut payload: Value = serde_json::from_str(&event.payload)?;
         let mut patch = payload.clone();
         for field in ["start", "end"] {
@@ -680,14 +713,7 @@ impl Google {
                 response = self.send(Method::PATCH, update, Some(&patch), key).await?;
             }
         }
-        let status = response.status();
-        let retry = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        Ok((!status.is_success()).then_some((status, retry)))
+        Ok(response)
     }
 }
 
@@ -742,7 +768,7 @@ fn merge_token(tokens: &mut Value, replacement: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        domain::{Hearing, Observation},
+        domain::{Cancelled, Hearing, Observation},
         store::CaseInput,
     };
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Router};
@@ -759,8 +785,11 @@ mod tests {
         let store = Store::open(&fixture.path().join("cases.sqlite3"))?;
         let calls = Arc::new(AtomicUsize::new(0));
         let requests = calls.clone();
+        let deleted_ids = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let deletions = deleted_ids.clone();
         let mock = Router::new().fallback(move |request: Request| {
             let calls = requests.clone();
+            let deletions = deletions.clone();
             async move {
                 let path = request.uri().path();
                 match (request.method().as_str(), path) {
@@ -782,6 +811,16 @@ mod tests {
                         } else {
                             axum::Json(json!({"id":"updated"})).into_response()
                         }
+                    }
+                    ("DELETE", path) if path.starts_with("/calendars/prior-calendar/events/") => {
+                        let mut ids = deletions.lock().await;
+                        ids.push(path.rsplit('/').next().unwrap().to_owned());
+                        if ids.len() == 1 {
+                            StatusCode::TOO_MANY_REQUESTS
+                        } else {
+                            StatusCode::GONE
+                        }
+                        .into_response()
                     }
                     _ => StatusCode::BAD_REQUEST.into_response(),
                 }
@@ -841,6 +880,52 @@ mod tests {
         assert!(google.sync_one().await?);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(store.events(&case.id)?[0]["synced_at"].is_number());
+        let event_id = store.events(&case.id)?[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let check = |observed| -> Result<()> {
+            assert!(store.refresh(&ids[0])?);
+            let at = now();
+            let job = store.claim_case(at, &settings)?.unwrap();
+            store.complete(&job, observed, at, &settings)
+        };
+        let cancelled = |day: &str| Cancelled {
+            day: day.into(),
+            kind: "변론".into(),
+            clock: String::new(),
+        };
+        check(Observation {
+            cancelled_hearings: [cancelled("2099-10-08")].into(),
+            hearings: vec![Hearing {
+                day: "2099-10-09".into(),
+                clock: "14:30".into(),
+                kind: "변론".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })?;
+        assert!(google.sync_one().await?);
+        assert_eq!(store.events(&case.id)?[0]["id"], event_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        check(Observation {
+            cancelled_hearings: [cancelled("2099-10-09")].into(),
+            ..Default::default()
+        })?;
+        assert!(store.events(&case.id)?.is_empty());
+        assert!(google.sync_one().await?);
+        assert!(!google.sync_one().await?);
+        store.write(|db| {
+            db.execute(
+                "UPDATE events SET next_sync=0 WHERE id=?1 AND delete_calendar='prior-calendar'",
+                [&event_id],
+            )?;
+            Ok(())
+        })?;
+        assert!(google.sync_one().await?);
+        assert!(!google.sync_one().await?);
+        assert_eq!(*deleted_ids.lock().await, [event_id.clone(), event_id]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         server.abort();
         Ok(())
     }

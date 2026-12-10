@@ -756,7 +756,7 @@ fn snapshot(
             location: plain(&row["dxdyPlcNm"]),
             result: plain(&row["dxdyRsltNm"]),
         };
-        hearings.insert(h.signature(), h);
+        hearings.insert((h.signature(), h.clock.clone()), h);
     }
     // Capture cancellations before deduplication so a later row cannot hide a cancellation.
     for row in items(&data["dlt_rcntDxdyLst"]) {
@@ -770,7 +770,11 @@ fn snapshot(
             if kind == "선고" && domain::no_hearing_judgment_cancelled(&result) {
                 o.cancel_no_hearing_verdict(day);
             } else {
-                o.cancelled_hearings.insert(Cancelled { day, kind });
+                o.cancelled_hearings.insert(Cancelled {
+                    day,
+                    kind,
+                    clock: domain::clock(&plain(&row["dxdyHm"])),
+                });
             }
         }
     }
@@ -834,7 +838,14 @@ fn snapshot(
                         .iter()
                         .any(|w| text.contains(w));
             if is_cancelled {
-                o.cancelled_hearings.insert(Cancelled { day, kind });
+                let clock = domain::clock(&text);
+                if !clock.is_empty()
+                    || !o.cancelled_hearings.iter().any(|change| {
+                        change.day == day && change.kind == kind && !change.clock.is_empty()
+                    })
+                {
+                    o.cancelled_hearings.insert(Cancelled { day, kind, clock });
+                }
             } else if !hearings.values().any(|h| h.day == day && h.kind == kind) {
                 let h = Hearing {
                     day,
@@ -843,7 +854,7 @@ fn snapshot(
                     result,
                     ..Default::default()
                 };
-                hearings.insert(h.signature(), h);
+                hearings.insert((h.signature(), h.clock.clone()), h);
             }
         }
     }
@@ -1601,6 +1612,37 @@ mod tests {
             Vec::new(),
         );
         assert!(!observation.order());
+    }
+
+    #[test]
+    fn keeps_the_new_time_for_a_hearing_moved_on_the_same_day() {
+        let response = json!({"dlt_rcntDxdyLst":[
+            {"dxdyYmd":"20261217","dxdyHm":"1000","dxdyKndNm":"판결선고기일","dxdyRsltNm":"변경"},
+            {"dxdyYmd":"20261217","dxdyHm":"1400","dxdyKndNm":"판결선고기일"},
+            {"dxdyYmd":"20261216","dxdyHm":"1500","dxdyKndNm":"변론기일","dxdyRsltNm":"기일변경신청서 제출"}
+        ]});
+        let observed = snapshot(
+            &response,
+            None,
+            &HashMap::new(),
+            "",
+            "2026가단1",
+            "가상당사자",
+            vec![],
+        );
+        assert_eq!(
+            observed
+                .hearings
+                .iter()
+                .map(|hearing| hearing.clock.as_str())
+                .collect::<Vec<_>>(),
+            ["15:00", "14:00"]
+        );
+        assert!(!observed.cancelled_verdict_days.contains("2026-12-17"));
+        assert_eq!(
+            observed.cancelled_hearings.iter().next().unwrap().clock,
+            "10:00"
+        );
     }
 
     #[test]

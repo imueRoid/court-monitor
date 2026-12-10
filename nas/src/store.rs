@@ -107,6 +107,7 @@ pub struct Event {
     pub hearing: String,
     pub payload: String,
     pub hash: String,
+    pub delete_calendar: String,
     held: bool,
     lease: String,
     failures: u32,
@@ -120,6 +121,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
         hearing: row.get("hearing")?,
         payload: row.get("payload")?,
         hash: row.get("payload_hash")?,
+        delete_calendar: row.get("delete_calendar")?,
         held: row.get("held")?,
         lease: row.get("lease_token")?,
         failures: row.get("failures")?,
@@ -247,6 +249,10 @@ impl Store {
             let has_held = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='held')", [], |r| r.get::<_, bool>(0))?;
             if !has_held {
                 db.execute("ALTER TABLE events ADD COLUMN held INTEGER NOT NULL DEFAULT 0", [])?;
+            }
+            let has_delete_calendar = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='delete_calendar')", [], |r| r.get::<_, bool>(0))?;
+            if !has_delete_calendar {
+                db.execute("ALTER TABLE events ADD COLUMN delete_calendar TEXT NOT NULL DEFAULT ''", [])?;
             }
             case_activity::restore_case_links(db)?;
             repair_masked_appeal_parties(db, now())?;
@@ -909,6 +915,7 @@ impl Store {
                     last_error='',failures=0,lease_until=0,lease_token='' WHERE id=?3", params![serde_json::to_string(&o)?,at,job.id])?;
                 let message = if state == "other_counsel" { "종료된 사건의 진행 내역을 수동으로 확인했습니다." }
                     else { "다른 대리인이 확인되어 자동 조회를 종료했습니다." };
+                cancel_hearing_events(db, &job.id, &o, at)?;
                 return log(db,&job.id,at,"info",&format!("{completed} · {message}"));
             }
             if active && (o.order() || !o.mediation_cases.is_empty()) {
@@ -935,10 +942,7 @@ impl Store {
             db.execute("UPDATE cases SET state=?1,snapshot=?2,last_checked=?3,next_check=?4,last_error='',failures=0,
                 verdict_day=?5,verdict_count=?6,verdict_count_day=?7,lease_until=0,lease_token='',manual=?8 WHERE id=?9",
                 params![plan.state,serde_json::to_string(&o)?,at,due,plan.verdict_day,plan.count,plan.count_day,manual,job.id])?;
-            let signatures: BTreeSet<_> = o.hearings.iter().map(Hearing::signature).collect();
-            for hearing in o.calendar_hearings(moment) {
-                observe_event(db, job, hearing, &o, &signatures, moment)?;
-            }
+            sync_hearing_events(db, job, &o, moment)?;
             if let Some(docket) = o.docket.as_ref().filter(|_| o.counsel.is_some() && o.warnings.is_empty()) {
                 for reminder in docket.reminders(&job.number, &o.case_category, current_lawyer, today) {
                     observe_reminder(db, job, reminder, at)?;
@@ -947,21 +951,7 @@ impl Store {
             if let JudgmentDeadline::Scheduled(reminder) = deadline {
                 observe_reminder(db, job, reminder, at)?;
             }
-            let mut stmt = db.prepare("SELECT * FROM events WHERE case_id=?1 AND NOT held")?;
-            let events = stmt.query_map([&job.id], event_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for event in events {
-                let h: Hearing = serde_json::from_str(&event.hearing)?;
-                if h.kind != "선고" || !o.cancelled_verdict_days.contains(&h.day) { continue; }
-                let mut payload: Value = serde_json::from_str(&event.payload)?;
-                let title = payload["summary"].as_str().unwrap_or("");
-                if title.starts_with("[취소·변경]") { continue; }
-                payload["summary"] = json!(format!("[취소·변경] {title}"));
-                payload["description"] = json!(format!("{}<br><br>기일 취소·변경 또는 이후 공판·변론 재개가 확인되어 기존 선고기일을 제외했습니다.",
-                    payload["description"].as_str().unwrap_or("")));
-                let text = serde_json::to_string(&payload)?;
-                db.execute("UPDATE events SET payload=?1,payload_hash=?2,next_sync=?3,last_error='',failures=0 WHERE id=?4",
-                    params![text,hash(&text),at,event.id])?;
-            }
+            cancel_hearing_events(db, &job.id, &o, at)?;
             let status = if plan.state == "done" { " · 주문 확인" } else { "" };
             log(db, &job.id, at, "info", &format!("{completed}{status}"))
         })
@@ -1002,21 +992,68 @@ impl Store {
 
     pub fn claim_event(&self, at: f64) -> Result<Option<Event>> {
         self.write(|db| {
-            let mut event = db.query_row("SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
-                WHERE c.state!='other_counsel' AND NOT e.held AND e.payload_hash!=e.synced_hash AND e.next_sync<=?1 AND e.lease_until<=?1
-                ORDER BY e.next_sync LIMIT 1",[at],event_row).optional()?;
+            let target: String = meta(db, "calendar_target")?.unwrap_or_default();
+            let mut event = db
+                .query_row(
+                    "SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
+                WHERE e.next_sync<=?1 AND e.lease_until<=?1 AND
+                ((c.state!='other_counsel' AND NOT e.held AND e.payload_hash!=e.synced_hash)
+                    OR (e.delete_calendar!='' AND e.delete_calendar=?2))
+                ORDER BY e.next_sync LIMIT 1",
+                    params![at, target],
+                    event_row,
+                )
+                .optional()?;
             if let Some(event) = &mut event {
                 event.lease = hex::encode(random::<16>()?);
-                db.execute("UPDATE events SET lease_token=?1,lease_until=?2 WHERE id=?3",params![event.lease,at+180.0,event.id])?;
+                db.execute(
+                    "UPDATE events SET lease_token=?1,lease_until=?2 WHERE id=?3",
+                    params![event.lease, at + 180.0, event.id],
+                )?;
             }
             Ok(event)
         })
     }
 
+    pub fn reconcile_saved_calendar_cancellations(&self, at: f64) -> Result<()> {
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT c.id FROM cases c WHERE EXISTS (
+            SELECT 1 FROM events e WHERE e.case_id=c.id AND NOT e.held
+            AND (e.payload LIKE '%\"[취소·변경] %' OR CASE WHEN json_valid(c.snapshot) THEN
+                json_array_length(c.snapshot,'$.cancelled_hearings')>0 OR
+                json_array_length(c.snapshot,'$.cancelled_verdict_days')>0 END)
+        )",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for id in ids {
+            self.write(|db| {
+                let snapshot: Option<String> = db
+                    .query_row("SELECT snapshot FROM cases WHERE id=?1", [&id], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                if let Some(observed) = snapshot.and_then(|raw| Observation::read(&raw).ok()) {
+                    cancel_hearing_events(db, &id, &observed, at)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn event_synced(&self, event: &Event, at: f64) -> Result<()> {
         self.write(|db| {
-            db.execute("UPDATE events SET synced_hash=?1,synced_at=?2,last_error='',failures=0,lease_until=0,lease_token=''
-                WHERE id=?3 AND lease_token=?4", params![event.hash,at,event.id,event.lease])?;
+            if event.delete_calendar.is_empty() {
+                db.execute("UPDATE events SET synced_hash=?1,synced_at=?2,last_error='',failures=0,lease_until=0,lease_token=''
+                    WHERE id=?3 AND lease_token=?4", params![event.hash,at,event.id,event.lease])?;
+            } else {
+                db.execute("DELETE FROM events WHERE id=?1 AND lease_token=?2 AND delete_calendar=?3",
+                    params![event.id,event.lease,event.delete_calendar])?;
+            }
             Ok(())
         })
     }
@@ -1262,12 +1299,109 @@ fn save_default_lawyer(db: &Connection, name: &str, time: f64) -> Result<()> {
     Ok(())
 }
 
+fn hearing_cancelled(observed: &Observation, hearing: &Hearing) -> bool {
+    if hearing.kind == "선고" {
+        if observed.order() && crate::domain::day(observed.text("선고일자")) == hearing.day {
+            return false;
+        }
+        if observed.cancelled_verdict_days.contains(&hearing.day) {
+            return true;
+        }
+    }
+    observed
+        .cancelled_hearings
+        .iter()
+        .any(|change| change.matches(hearing))
+}
+
+fn managed_hearings(db: &Connection, case_id: &str) -> Result<Vec<(Event, Hearing)>> {
+    let mut stmt = db.prepare(
+        "SELECT * FROM events WHERE case_id=?1 AND NOT held AND signature NOT LIKE 'reminder|%'",
+    )?;
+    let events = stmt
+        .query_map([case_id], event_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    events
+        .into_iter()
+        .map(|event| {
+            let hearing = serde_json::from_str(&event.hearing)?;
+            Ok((event, hearing))
+        })
+        .collect()
+}
+
+fn cancel_hearing_events(
+    db: &Connection,
+    case_id: &str,
+    observed: &Observation,
+    at: f64,
+) -> Result<()> {
+    let events = managed_hearings(db, case_id)?;
+    let target: String = meta(db, "calendar_target")?.unwrap_or_default();
+    for (event, hearing) in events {
+        let legacy_cancelled = serde_json::from_str::<Value>(&event.payload).is_ok_and(|payload| {
+            payload["summary"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("[취소·변경] "))
+        });
+        let still_scheduled = observed.hearings.iter().any(|current| {
+            current.signature() == event.signature && current.clock == hearing.clock
+        }) || hearing.kind == "선고"
+            && observed.order()
+            && crate::domain::day(observed.text("선고일자")) == hearing.day;
+        if !hearing_cancelled(observed, &hearing) && (!legacy_cancelled || still_scheduled) {
+            continue;
+        }
+        if target.is_empty() {
+            db.execute("DELETE FROM events WHERE id=?1", [&event.id])?;
+        } else {
+            db.execute(
+                "UPDATE events SET signature='cancelled|' || id,held=1,delete_calendar=?1,
+                next_sync=?2,last_error='',failures=0 WHERE id=?3",
+                params![target, at, event.id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_hearing_events(
+    db: &Connection,
+    case: &CaseJob,
+    observed: &Observation,
+    moment: chrono::DateTime<Tz>,
+) -> Result<()> {
+    let managed = managed_hearings(db, &case.id)?;
+    let mut wanted: BTreeMap<_, _> = observed
+        .calendar_hearings(moment)
+        .into_iter()
+        .map(|hearing| (hearing.signature(), hearing))
+        .collect();
+    for hearing in &observed.hearings {
+        let signature = hearing.signature();
+        if managed.iter().any(|(event, old)| {
+            event.signature == signature
+                || old.kind == hearing.kind
+                    && hearing_cancelled(observed, old)
+                    && hearing
+                        .moment(moment.timezone())
+                        .is_some_and(|at| at > moment)
+        }) {
+            wanted.insert(signature, hearing.clone());
+        }
+    }
+    for hearing in wanted.into_values() {
+        observe_event(db, case, hearing, observed, &managed, moment)?;
+    }
+    Ok(())
+}
+
 fn observe_event(
     db: &Connection,
     case: &CaseJob,
     mut hearing: Hearing,
     o: &Observation,
-    actual: &BTreeSet<String>,
+    managed: &[(Event, Hearing)],
     moment: chrono::DateTime<Tz>,
 ) -> Result<()> {
     let signature = hearing.signature();
@@ -1285,14 +1419,39 @@ fn observe_event(
             .moment(moment.timezone())
             .is_some_and(|time| time > moment)
     {
-        let mut stmt = db.prepare(
-            "SELECT * FROM events WHERE case_id=?1 AND NOT held AND start_ts>?2 ORDER BY start_ts",
-        )?;
-        for e in stmt.query_map(params![case.id, at], event_row)? {
-            let event = e?;
-            if !event.signature.starts_with("reminder|") && !actual.contains(&event.signature) {
-                existing = Some(event);
-                break;
+        let incoming = o
+            .hearings
+            .iter()
+            .filter(|current| {
+                current.kind == hearing.kind
+                    && current
+                        .moment(moment.timezone())
+                        .is_some_and(|time| time > moment)
+                    && !managed
+                        .iter()
+                        .any(|(event, _)| event.signature == current.signature())
+            })
+            .count();
+        if incoming == 1 {
+            let mut previous = managed.iter().filter(|(event, old)| {
+                old.kind == hearing.kind
+                    && !o
+                        .hearings
+                        .iter()
+                        .any(|current| current.signature() == event.signature)
+                    && (hearing_cancelled(o, old)
+                        || old
+                            .moment(moment.timezone())
+                            .is_some_and(|time| time > moment))
+            });
+            if let (Some((event, _)), None) = (previous.next(), previous.next()) {
+                existing = db
+                    .query_row(
+                        "SELECT * FROM events WHERE id=?1 AND signature=?2 AND NOT held",
+                        params![event.id, event.signature],
+                        event_row,
+                    )
+                    .optional()?;
             }
         }
     }
@@ -2123,6 +2282,46 @@ mod tests {
             1
         );
         assert!(store.claim_case(at("20:00"), &settings)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_calendar_cancellations_keep_the_original_calendar_target() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("cases.sqlite3");
+        let store = Store::open(&path)?;
+        let id = store
+            .import(&[CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026가단1".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            }])?
+            .remove(0);
+        let at = now();
+        store.write(|db| {
+            calendar_target(db, "original-calendar")?;
+            for (event_id, signature, title) in [
+                ("cancelled-hearing", "2026-12-01|선고", "[취소·변경] 선고"),
+                ("active-hearing", "2026-12-02|변론|10:00", "변론"),
+            ] {
+                db.execute("INSERT INTO events(id,case_id,signature,hearing,start_ts,payload,payload_hash,synced_hash,next_sync)
+                    VALUES (?1,?2,?3,'{}',?4,?5,'synced','synced',?4)",
+                    params![event_id,id,signature,at,json!({"summary":title}).to_string()])?;
+            }
+            Ok(())
+        })?;
+        store.reconcile_saved_calendar_cancellations(at)?;
+        let reopened = Store::open(&path)?;
+        reopened.set_meta("calendar_target", "another-calendar")?;
+        assert!(reopened.claim_event(at)?.is_none());
+        reopened.set_meta("calendar_target", "original-calendar")?;
+        let delete = reopened.claim_event(at)?.unwrap();
+        assert_eq!(delete.id, "cancelled-hearing");
+        assert_eq!(delete.delete_calendar, "original-calendar");
+        reopened.event_synced(&delete, at)?;
+        assert!(reopened.claim_event(at)?.is_none());
+        assert_eq!(reopened.events(&id)?[0]["id"], "active-hearing");
         Ok(())
     }
 
