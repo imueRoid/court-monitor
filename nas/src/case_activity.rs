@@ -96,10 +96,9 @@ fn hearing_label(h: &Hearing) -> String {
 fn hearing_changes(before: &Observation, after: &Observation, today: &str) -> Vec<Change<'static>> {
     let existing: BTreeMap<_, _> = before.hearings.iter().map(|h| (h.signature(), h)).collect();
     let incoming: BTreeMap<_, _> = after.hearings.iter().map(|h| (h.signature(), h)).collect();
-    let cancelled: BTreeSet<_> = after
+    let cancelled: Vec<_> = after
         .cancelled_hearings
         .difference(&before.cancelled_hearings)
-        .map(|h| (h.day.as_str(), h.kind.as_str()))
         .collect();
     let mut new: Vec<_> = incoming
         .iter()
@@ -120,7 +119,7 @@ fn hearing_changes(before: &Observation, after: &Observation, today: &str) -> Ve
         }
         // A disappearance alone can be caused by a partial list. Require a court
         // cancellation, or an unambiguous time replacement on the same day.
-        let is_cancelled = cancelled.contains(&(old.day.as_str(), old.kind.as_str()));
+        let is_cancelled = cancelled.iter().any(|change| change.matches(old));
         if !is_cancelled && old.day.as_str() < today {
             continue;
         }
@@ -150,15 +149,16 @@ fn hearing_changes(before: &Observation, after: &Observation, today: &str) -> Ve
             changes.push(Change::new("hearing_cancelled", hearing_label(old), ""));
         }
     }
-    for (date, kind) in cancelled {
-        if date >= today
-            && !existing
-                .values()
-                .any(|old| old.day == date && old.kind == kind)
-        {
+    for change in cancelled {
+        if change.day.as_str() >= today && !existing.values().any(|old| change.matches(old)) {
             changes.push(Change::new(
                 "hearing_cancelled",
-                format!("{date} {kind}"),
+                [&change.day, &change.clock, &change.kind]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 "",
             ));
         }
@@ -791,10 +791,12 @@ mod tests {
                 Cancelled {
                     day: old_day.into(),
                     kind: "변론".into(),
+                    clock: String::new(),
                 },
                 Cancelled {
                     day: old_day.into(),
                     kind: "선고".into(),
+                    clock: String::new(),
                 },
             ]
             .into(),
@@ -998,7 +1000,7 @@ mod tests {
                 "hearings":[hearing("2026-11-28", "13:00", "변론"), hearing("2026-11-30", "13:00", "변론"),
                     hearing(day, "09:30", "변론"), hearing("2026-12-07","09:30","선고"),
                     hearing("2027-01-01", "10:00", "변론"), hearing("2027-01-03", "10:00", "변론")],
-                "cancelled_hearings":[Cancelled { day: "2026-12-07".into(), kind: "선고".into() }]
+                "cancelled_hearings":[Cancelled { day: "2026-12-07".into(), kind: "선고".into(), clock: String::new() }]
             });
             db.execute(
                 "UPDATE cases SET snapshot=?1 WHERE id=?2",
