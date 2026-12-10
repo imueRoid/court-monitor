@@ -478,6 +478,11 @@ fn summarize(
         let civil = plain(&fields["csUltmtDvsNm"]);
         let result = domain::terminal_result(&civil).unwrap_or(&civil);
         let closing_day = domain::day(&plain(&fields["csUltmtYmd"]));
+        if domain::suit_withdrawn(result) && !closing_day.is_empty() && closing_day <= today {
+            judgment = result.to_owned();
+            day = closing_day;
+            break;
+        }
         if !domain::has_order(result)
             || closing_day > today
             || domain::no_hearing_judgment_cancelled(&judgment)
@@ -1612,6 +1617,58 @@ mod tests {
             Vec::new(),
         );
         assert!(!observation.order());
+    }
+
+    #[test]
+    fn confirmed_withdrawal_overrides_a_later_hearing_still_listed_by_the_court() {
+        let response = json!({
+            "dma_csBasCtt":{"csUltmtYmd":"20261110","csUltmtDvsNm":"소취하"},
+            "dlt_rcntDxdyLst":[
+                {"dxdyYmd":"20261105","dxdyHm":"1110","dxdyKndNm":"변론기일"},
+                {"dxdyYmd":"20261210","dxdyHm":"1050","dxdyKndNm":"변론기일"}
+            ]
+        });
+        let read = |general: &Value, progress| {
+            snapshot(
+                general,
+                progress,
+                &HashMap::new(),
+                "",
+                "2026가합1",
+                "가상당사자",
+                vec![],
+            )
+        };
+        let observed = read(&response, None);
+        assert_eq!(
+            observed.suit_withdrawal_day().as_deref(),
+            Some("2026-11-10")
+        );
+        assert_eq!(observed.hearings.len(), 1);
+        assert_eq!(observed.hearings[0].day, "2026-11-05");
+
+        let mut no_closure = response.clone();
+        no_closure["dma_csBasCtt"] = json!({});
+        let filing =
+            json!({"dlt_csProgCtt":[{"progYmd":"20261026","progCtt":"원고 소취하서 제출"}]});
+        let open = read(&no_closure, Some(&filing));
+        assert!(open.suit_withdrawal_day().is_none());
+        assert_eq!(open.hearings.len(), 2);
+        let mut partial = open.clone();
+        partial.retain_judgment(&observed);
+        assert_eq!(
+            partial.suit_withdrawal_day(),
+            observed.suit_withdrawal_day()
+        );
+        assert_eq!(partial.hearings, observed.hearings);
+
+        let progress = json!({"dlt_csProgCtt":[{"progYmd":"20261110","progCtt":"종국 : 소취하"}]});
+        let from_progress = read(&no_closure, Some(&progress));
+        assert_eq!(
+            from_progress.suit_withdrawal_day(),
+            observed.suit_withdrawal_day()
+        );
+        assert_eq!(from_progress.hearings, observed.hearings);
     }
 
     #[test]
