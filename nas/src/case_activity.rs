@@ -538,6 +538,7 @@ fn calendar_month(db: &Connection, first: NaiveDate, full_weeks: bool) -> Result
         let (case, mut observed) = case_ref(row)?;
         let verdict_day = day(observed.text("선고일자"));
         if observed.order()
+            && !crate::domain::suit_withdrawn(observed.text("판결 주문"))
             && in_range(&verdict_day)
             && !observed
                 .hearings

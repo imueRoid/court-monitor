@@ -21,6 +21,17 @@ pub fn terminal_result(text: &str) -> Option<&str> {
     matches!(label.trim(), "종국" | "종국결과").then_some(result.trim())
 }
 
+pub fn suit_withdrawn(text: &str) -> bool {
+    let result: String = terminal_result(text)
+        .unwrap_or(text)
+        .split_whitespace()
+        .collect();
+    matches!(
+        result.as_str(),
+        "소취하" | "소취하간주" | "소취하(간주)" | "소취하종결" | "소취하로종결" | "취하간주"
+    )
+}
+
 pub fn has_order(text: &str) -> bool {
     !no_hearing_judgment_cancelled(text)
         && ![
@@ -253,6 +264,18 @@ impl Observation {
         self.summary.get(field).map(String::as_str).unwrap_or("")
     }
 
+    pub fn suit_withdrawal_day(&self) -> Option<String> {
+        let date = day(self.text("선고일자"));
+        (suit_withdrawn(self.text("판결 주문"))
+            && !date.is_empty()
+            && date
+                <= Utc::now()
+                    .with_timezone(&chrono_tz::Asia::Seoul)
+                    .date_naive()
+                    .to_string())
+        .then_some(date)
+    }
+
     pub fn retain_judgment(&mut self, previous: &Self) {
         // Later court responses may omit the row that cancelled a scheduled verdict.
         if !previous
@@ -287,6 +310,13 @@ impl Observation {
         }
         if !previous.order() || no_hearing_judgment_cancelled(self.text("판결 주문")) {
             return;
+        }
+        if !self.order() && previous.suit_withdrawal_day().is_some() {
+            for field in ["판결 주문", "선고일자"] {
+                self.summary
+                    .insert(field.into(), previous.text(field).into());
+            }
+            self.normalize();
         }
         let old_day = day(previous.text("선고일자"));
         let new_day = day(self.text("선고일자"));
@@ -325,6 +355,35 @@ impl Observation {
 
     pub fn normalize(&mut self) {
         self.hearings.retain(|h| !day(&h.day).is_empty());
+        if !self.order()
+            || suit_withdrawn(self.text("판결 주문")) && self.suit_withdrawal_day().is_none()
+        {
+            let today = Utc::now()
+                .with_timezone(&chrono_tz::Asia::Seoul)
+                .date_naive()
+                .to_string();
+            if let Some((date, result)) = self
+                .progress
+                .iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let result = [entry.result.as_str(), entry.content.as_str()]
+                        .into_iter()
+                        .filter_map(terminal_result)
+                        .find(|result| suit_withdrawn(result))?;
+                    let date = day(&entry.day);
+                    (!date.is_empty() && date <= today).then_some((date, result))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0))
+            {
+                self.summary.insert("판결 주문".into(), result.into());
+                self.summary
+                    .insert("선고일자".into(), date.replace('-', "."));
+            }
+        }
+        if let Some(withdrawn) = self.suit_withdrawal_day() {
+            self.hearings.retain(|hearing| hearing.day <= withdrawn);
+        }
         for at in self.no_hearing_cancellation_days() {
             self.cancel_no_hearing_verdict(at);
         }
@@ -615,7 +674,7 @@ impl Observation {
             chosen.insert(h.signature(), h.clone());
         }
         let verdict = day(self.text("선고일자"));
-        if !verdict.is_empty() && self.order() {
+        if !verdict.is_empty() && self.order() && !suit_withdrawn(self.text("판결 주문")) {
             let hearing = Hearing {
                 day: verdict,
                 kind: "선고".into(),

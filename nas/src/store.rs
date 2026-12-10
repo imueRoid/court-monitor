@@ -1020,7 +1020,8 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT c.id FROM cases c WHERE EXISTS (
             SELECT 1 FROM events e WHERE e.case_id=c.id AND NOT e.held
-            AND (e.payload LIKE '%\"[취소·변경] %' OR CASE WHEN json_valid(c.snapshot) THEN
+            AND (e.payload LIKE '%\"[취소·변경] %' OR REPLACE(c.snapshot,' ','') LIKE '%소취하%'
+                OR REPLACE(c.snapshot,' ','') LIKE '%취하간주%' OR CASE WHEN json_valid(c.snapshot) THEN
                 json_array_length(c.snapshot,'$.cancelled_hearings')>0 OR
                 json_array_length(c.snapshot,'$.cancelled_verdict_days')>0 END)
         )",
@@ -1338,7 +1339,9 @@ fn cancel_hearing_events(
 ) -> Result<()> {
     let events = managed_hearings(db, case_id)?;
     let target: String = meta(db, "calendar_target")?.unwrap_or_default();
+    let withdrawn = observed.suit_withdrawal_day();
     for (event, hearing) in events {
+        let after_withdrawal = withdrawn.as_ref().is_some_and(|date| hearing.day > *date);
         let legacy_cancelled = serde_json::from_str::<Value>(&event.payload).is_ok_and(|payload| {
             payload["summary"]
                 .as_str()
@@ -1349,7 +1352,10 @@ fn cancel_hearing_events(
         }) || hearing.kind == "선고"
             && observed.order()
             && crate::domain::day(observed.text("선고일자")) == hearing.day;
-        if !hearing_cancelled(observed, &hearing) && (!legacy_cancelled || still_scheduled) {
+        if !after_withdrawal
+            && !hearing_cancelled(observed, &hearing)
+            && (!legacy_cancelled || still_scheduled)
+        {
             continue;
         }
         if target.is_empty() {
@@ -2282,6 +2288,66 @@ mod tests {
             1
         );
         assert!(store.claim_case(at("20:00"), &settings)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn removes_only_hearings_after_confirmed_withdrawal_on_update_and_lookup() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let store = Store::open(&folder.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let ids = store.import(&["2026가합1", "2026가합2"].map(|number| CaseInput {
+            court: "가상법원".into(),
+            case_number: number.into(),
+            party: "가상당사자".into(),
+            representative: None,
+        }))?;
+        let at = now();
+        let hearing = |day: &str| Hearing {
+            day: day.into(),
+            kind: "변론".into(),
+            clock: "10:50".into(),
+            ..Default::default()
+        };
+        let closing = json!({"summary":{"판결 주문":"소취하","선고일자":"2026.11.10"},
+            "hearings":[hearing("2026-12-10")]});
+        store.write(|db| {
+            calendar_target(db, "example-calendar")?;
+            db.execute("UPDATE cases SET state='done',next_check=NULL,snapshot=?1 WHERE id=?2", params![closing.to_string(),ids[0]])?;
+            for id in &ids {
+                for date in ["2026-11-05", "2026-11-10", "2026-12-10"] {
+                    let event = hearing(date);
+                    db.execute("INSERT INTO events(id,case_id,signature,hearing,start_ts,payload,payload_hash,synced_hash,next_sync)
+                        VALUES (?1,?2,?3,?4,?5,'{}','synced','synced',?5)",
+                        params![format!("{id}-{date}"),id,event.signature(),serde_json::to_string(&event)?,at])?;
+                }
+            }
+            Ok(())
+        })?;
+        store.reconcile_saved_calendar_cancellations(at)?;
+        let deletion = store.claim_event(at)?.unwrap();
+        assert_eq!(deletion.id, format!("{}-2026-12-10", ids[0]));
+        assert_eq!(deletion.delete_calendar, "example-calendar");
+        store.event_synced(&deletion, at)?;
+        assert!(store.claim_event(at)?.is_none());
+
+        let job = store.claim_case(at, &settings)?.unwrap();
+        assert_eq!(job.id, ids[1]);
+        store.complete(
+            &job,
+            Observation::read(&closing.to_string())?,
+            at,
+            &settings,
+        )?;
+        let deletion = store.claim_event(at)?.unwrap();
+        assert_eq!(deletion.id, format!("{}-2026-12-10", ids[1]));
+        store.event_synced(&deletion, at)?;
+        assert!(store.claim_event(at)?.is_none());
+        for id in &ids {
+            assert_eq!(store.events(id)?.len(), 2);
+        }
+        let month = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert_eq!(store.workspace_calendar(month, false)?["items"], json!([]));
         Ok(())
     }
 
