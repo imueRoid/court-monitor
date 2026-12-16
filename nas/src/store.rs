@@ -895,12 +895,15 @@ impl Store {
                 previous.summary.clear();
             }
             o.retain_judgment(&previous);
+            if !o.warnings.is_empty() {
+                case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
+                o.normalize();
+            }
             let new_information = case_activity::record_changes(db, &job.id, &previous, &o, at)?;
             let mut completed = format!("{} 정보 조회 완료", job.number);
             if new_information > 0 {
                 completed.push_str(&format!("(새 정보 {new_information}건)"));
             }
-            case_activity::retain_progress_during_partial_lookup(&previous.progress, &mut o);
             if state == "other_counsel" && o.warnings.is_empty() {
                 o.manual_progress_updates = manual_progress_updates(&previous, &o);
             }
@@ -1354,6 +1357,7 @@ fn cancel_hearing_events(
             && crate::domain::day(observed.text("선고일자")) == hearing.day;
         if !after_withdrawal
             && !hearing_cancelled(observed, &hearing)
+            && !observed.verdict_replaced_by_trial_notice(&hearing)
             && (!legacy_cancelled || still_scheduled)
         {
             continue;
@@ -1387,6 +1391,10 @@ fn sync_hearing_events(
         let signature = hearing.signature();
         if managed.iter().any(|(event, old)| {
             event.signature == signature
+                || hearing.kind == "변론"
+                    && old.day == hearing.day
+                    && (old.clock.is_empty() || old.clock == hearing.clock)
+                    && observed.verdict_replaced_by_trial_notice(old)
                 || old.kind == hearing.kind
                     && hearing_cancelled(observed, old)
                     && hearing
@@ -1419,6 +1427,21 @@ fn observe_event(
             event_row,
         )
         .optional()?;
+    if existing.is_none() && hearing.kind == "변론" {
+        if let Some((event, _)) = managed.iter().find(|(_, old)| {
+            old.day == hearing.day
+                && (old.clock.is_empty() || old.clock == hearing.clock)
+                && o.verdict_replaced_by_trial_notice(old)
+        }) {
+            existing = db
+                .query_row(
+                    "SELECT * FROM events WHERE id=?1 AND signature=?2 AND NOT held",
+                    params![event.id, event.signature],
+                    event_row,
+                )
+                .optional()?;
+        }
+    }
     if existing.is_none()
         && o.warnings.is_empty()
         && hearing
@@ -2288,6 +2311,56 @@ mod tests {
             1
         );
         assert!(store.claim_case(at("20:00"), &settings)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn trial_notice_updates_the_existing_calendar_event_and_judgment_stage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(&directory.path().join("cases.sqlite3"))?;
+        let settings = Settings::from_env()?;
+        let id = store
+            .import(&[CaseInput {
+                court: "가상법원".into(),
+                case_number: "2026가단1".into(),
+                party: "가상당사자".into(),
+                representative: None,
+            }])?
+            .remove(0);
+        let at =
+            chrono::DateTime::parse_from_rfc3339("2026-12-16T10:48:00+09:00")?.timestamp() as f64;
+        let complete = |observed| -> Result<()> {
+            store.write(|db| {
+                db.execute("UPDATE cases SET next_check=0 WHERE id=?1", [&id])?;
+                Ok(())
+            })?;
+            let job = store.claim_case(at, &settings)?.unwrap();
+            store.complete(&job, observed, at, &settings)
+        };
+        let scheduled = json!({"hearings":[{"day":"2027-02-23","kind":"선고","clock":"10:20","location":"법정 제404호"}]});
+        complete(Observation::read(&scheduled.to_string())?)?;
+        let original = store.claim_event(at)?.unwrap();
+        store.event_synced(&original, at)?;
+
+        let mut corrected = scheduled;
+        corrected["no_hearing_cancelled_through"] = json!("2026-12-22");
+        corrected["progress"] = json!([
+            {"day":"2026-12-16","content":"무변론판결선고기일취소통지서 송달","action":"4","result":""},
+            {"day":"2026-12-16","content":"변론기일통지서 송달","action":"4","result":""}
+        ]);
+        complete(Observation::read(&corrected.to_string())?)?;
+        let event = store.claim_event(at)?.unwrap();
+        assert_eq!(event.id, original.id);
+        assert_eq!(event.signature, "2027-02-23|변론|10:20");
+        assert!(event.delete_calendar.is_empty());
+        assert_eq!(store.events(&id)?.len(), 1);
+
+        let observed = Observation::read(&corrected.to_string())?;
+        let moment = local(at, settings.timezone);
+        assert_eq!(
+            observed.judgment_stage("2026-12-16", observed.next(moment), ""),
+            crate::domain::JudgmentStage::BeforeVerdict
+        );
         Ok(())
     }
 

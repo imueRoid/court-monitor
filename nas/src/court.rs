@@ -837,13 +837,13 @@ fn snapshot(
         }
         if let Some(m) = HEARING.captures(&text) {
             let kind = domain::kind(&m[1]);
+            let clock = domain::clock(&text);
             let is_cancelled = domain::hearing_result_cancelled(&result)
                 || cancelled_entry
                     && !["신청", "통지서", "제출", "접수"]
                         .iter()
                         .any(|w| text.contains(w));
             if is_cancelled {
-                let clock = domain::clock(&text);
                 if !clock.is_empty()
                     || !o.cancelled_hearings.iter().any(|change| {
                         change.day == day && change.kind == kind && !change.clock.is_empty()
@@ -851,11 +851,14 @@ fn snapshot(
                 {
                     o.cancelled_hearings.insert(Cancelled { day, kind, clock });
                 }
-            } else if !hearings.values().any(|h| h.day == day && h.kind == kind) {
+            } else if !hearings
+                .values()
+                .any(|h| h.day == day && (h.kind == kind || !clock.is_empty() && h.clock == clock))
+            {
                 let h = Hearing {
                     day,
                     kind,
-                    clock: domain::clock(&text),
+                    clock,
                     result,
                     ..Default::default()
                 };
@@ -1669,6 +1672,57 @@ mod tests {
             observed.suit_withdrawal_day()
         );
         assert_eq!(from_progress.hearings, observed.hearings);
+    }
+
+    #[test]
+    fn paired_notices_correct_a_single_trial_mislabeled_as_a_verdict() {
+        let general = json!({"dlt_rcntDxdyLst":[
+            {"dxdyYmd":"20261222","dxdyHm":"1400","dxdyKndNm":"판결선고기일","dxdyRsltNm":"무변론판결취소"},
+            {"dxdyYmd":"20270223","dxdyHm":"1020","dxdyKndNm":"판결선고기일","dxdyPlcNm":"법정 제404호"}
+        ]});
+        let progress = json!({"dlt_csProgCtt":[
+            {"progYmd":"20261210","progCtt":"판결선고기일통지서(무변론) 송달","progCttDvs":"4"},
+            {"progYmd":"20261216","progCtt":"무변론판결선고기일취소통지서 송달","progCttDvs":"4"},
+            {"progYmd":"20261216","progCtt":"변론기일통지서 송달","progCttDvs":"4"},
+            {"progYmd":"20270223","progCtt":"판결선고기일(법정 제404호 10:20)","progCttDvs":"1"}
+        ]});
+        let read = |general: &Value, progress| {
+            snapshot(
+                general,
+                progress,
+                &HashMap::new(),
+                "",
+                "2026가단1",
+                "가상당사자",
+                vec![],
+            )
+        };
+        let corrected = read(&general, Some(&progress));
+        assert_eq!(corrected.hearings.len(), 1);
+        assert_eq!(corrected.hearings[0].kind, "변론");
+        assert_eq!(corrected.hearings[0].clock, "10:20");
+        assert_eq!(corrected.hearings[0].location, "법정 제404호");
+
+        let mut new_verdict = progress.clone();
+        new_verdict["dlt_csProgCtt"].as_array_mut().unwrap().push(
+            json!({"progYmd":"20261219","progCtt":"판결선고기일통지서 송달","progCttDvs":"4"}),
+        );
+        assert_eq!(read(&general, Some(&new_verdict)).hearings[0].kind, "선고");
+        let mut several_hearings = general.clone();
+        several_hearings["dlt_rcntDxdyLst"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"dxdyYmd":"20270106","dxdyHm":"1120","dxdyKndNm":"변론기일"}));
+        assert_eq!(
+            read(&several_hearings, Some(&progress)).hearings[1].kind,
+            "선고"
+        );
+        let mut explicit_trial = general.clone();
+        explicit_trial["dlt_rcntDxdyLst"][1]["dxdyKndNm"] =
+            json!("변론기일 (무변론판결선고기일 변경)");
+        let explicit = read(&explicit_trial, Some(&new_verdict));
+        assert_eq!(explicit.hearings.len(), 1);
+        assert_eq!(explicit.hearings[0].kind, "변론");
     }
 
     #[test]

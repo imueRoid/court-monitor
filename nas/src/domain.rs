@@ -223,6 +223,8 @@ pub fn trial(hearing: &Hearing) -> bool {
 }
 
 pub fn kind(value: &str) -> String {
+    let label = value.trim();
+    let label = label.strip_prefix("무변론").unwrap_or(label);
     [
         "선고",
         "변론준비",
@@ -235,7 +237,9 @@ pub fn kind(value: &str) -> String {
         "화해",
     ]
     .into_iter()
-    .find(|word| value.contains(word))
+    .filter_map(|word| label.find(word).map(|position| (position, word)))
+    .min_by_key(|(position, word)| (*position, std::cmp::Reverse(word.len())))
+    .map(|(_, word)| word)
     .unwrap_or(if value.trim().is_empty() {
         "기일"
     } else {
@@ -468,8 +472,65 @@ impl Observation {
                 || h.day.as_str() > cutoff
                 || confirmed_day.as_deref() == Some(h.day.as_str())
         });
+        if let Some(index) = self.replacement_trial_index() {
+            self.hearings[index].kind = "변론".into();
+        }
         self.hearings
             .sort_by(|a, b| (&a.day, &a.clock, &a.kind).cmp(&(&b.day, &b.clock, &b.kind)));
+    }
+
+    fn replacement_trial_index(&self) -> Option<usize> {
+        if self.order() || self.no_hearing_cancelled_through.is_empty() {
+            return None;
+        }
+
+        let mut cancellations = BTreeSet::new();
+        let mut trials = BTreeSet::new();
+        let mut last_verdict_notice = "";
+        for entry in self
+            .progress
+            .iter()
+            .flatten()
+            .filter(|entry| entry.document_action() == Some("delivery"))
+        {
+            let text: String = entry.content.split_whitespace().collect();
+            if text.contains("무변론") && text.contains("선고기일취소통지서") {
+                cancellations.insert(entry.day.as_str());
+            } else if text.contains("선고기일통지서") {
+                last_verdict_notice = last_verdict_notice.max(&entry.day);
+            } else if text.contains("변론기일통지서") {
+                trials.insert(entry.day.as_str());
+            }
+        }
+        let date = cancellations.intersection(&trials).last().copied()?;
+        if last_verdict_notice >= date {
+            return None;
+        }
+
+        // Delivery rows do not identify the new slot. Only use the notices
+        // when there is a single candidate after the cancelled verdict.
+        let after = date.max(&self.no_hearing_cancelled_through);
+        let mut hearings = self
+            .hearings
+            .iter()
+            .enumerate()
+            .filter(|(_, hearing)| hearing.day.as_str() > after);
+        let (index, hearing) = hearings.next()?;
+        (hearings.next().is_none()
+            && matches!(hearing.kind.as_str(), "선고" | "변론")
+            && hearing.result.is_empty()
+            && !hearing.clock.is_empty())
+        .then_some(index)
+    }
+
+    pub fn verdict_replaced_by_trial_notice(&self, previous: &Hearing) -> bool {
+        previous.kind == "선고"
+            && self.replacement_trial_index().is_some_and(|index| {
+                let current = &self.hearings[index];
+                current.kind == "변론"
+                    && current.day == previous.day
+                    && (previous.clock.is_empty() || current.clock == previous.clock)
+            })
     }
 
     pub fn has_no_hearing_judgment_cancellation(&self) -> bool {
