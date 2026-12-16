@@ -2361,6 +2361,10 @@ mod tests {
             observed.judgment_stage("2026-12-16", observed.next(moment), ""),
             crate::domain::JudgmentStage::BeforeVerdict
         );
+        assert_eq!(
+            observed.judgment_stage("2027-02-24", None, "2027-02-23"),
+            crate::domain::JudgmentStage::BeforeVerdict
+        );
         Ok(())
     }
 

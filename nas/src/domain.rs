@@ -658,6 +658,14 @@ impl Observation {
                 .cancelled_verdict_days
                 .last()
                 .is_none_or(|latest| at > latest.as_str())
+            && (!self
+                .hearings
+                .iter()
+                .any(|hearing| hearing.day == at && trial(hearing))
+                || self
+                    .hearings
+                    .iter()
+                    .any(|hearing| hearing.day == at && hearing.kind == "선고"))
     }
 
     pub fn judgment_stage(
