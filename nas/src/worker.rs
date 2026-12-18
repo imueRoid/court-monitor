@@ -18,6 +18,7 @@ struct Worker {
     settings: Arc<Settings>,
     client: Option<Court>,
     last_request: f64,
+    last_checkpoint: f64,
 }
 
 impl Worker {
@@ -35,10 +36,19 @@ impl Worker {
     async fn tick(&mut self) -> Result<()> {
         let at = now();
         let should_claim = at - self.last_request >= self.settings.request_gap_seconds as f64;
+        self.store.heartbeat(at);
+        // Keep the live heartbeat on every tick. Persist a recovery checkpoint
+        // less often, independently of court scheduling and the DB health probe.
+        let checkpoint = at - self.last_checkpoint >= 30.0 || at < self.last_checkpoint;
+        if !should_claim && !checkpoint {
+            return Ok(());
+        }
         let store = self.store.clone();
         let settings = self.settings.clone();
         let job = spawn_blocking(move || {
-            store.set_meta("worker_heartbeat", at)?;
+            if checkpoint {
+                store.set_meta("worker_heartbeat", at)?;
+            }
             if should_claim {
                 store.claim_case(at, &settings)
             } else {
@@ -46,6 +56,9 @@ impl Worker {
             }
         })
         .await??;
+        if checkpoint {
+            self.last_checkpoint = at;
+        }
         let Some(job) = job else {
             return Ok(());
         };
@@ -109,6 +122,7 @@ pub async fn court(store: Store, settings: Arc<Settings>, journal: Journal) {
         settings,
         client: None,
         last_request: 0.0,
+        last_checkpoint: 0.0,
     };
     let mut last_error = None;
     if let Err(error) = jobs.client().await {

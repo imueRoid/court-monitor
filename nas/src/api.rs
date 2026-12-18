@@ -153,6 +153,7 @@ pub fn protected() -> Router<Arc<App>> {
         .route("/api/workspace", get(workspace))
         .route("/api/workspace/changes", get(workspace_changes))
         .route("/api/workspace/calendar", get(workspace_calendar))
+        .route("/api/poll", get(poll))
         .route("/api/cases", get(cases).post(add))
         .route("/api/cases/import", post(import))
         .route("/api/cases/delete", post(delete))
@@ -373,7 +374,7 @@ async fn bootstrap(
             "build":app.build,"release_notes":recent_release_notes(app.build["version"].as_str()),"diagnostics_available":true,
             "google":app.google.status()?,"courts":app.store.meta::<Vec<String>>("courts")?.unwrap_or_default(),
             "lawyer_name":app.store.meta::<String>("lawyer_name")?.unwrap_or_default(),
-            "case_workspace":true,"workspace_calendar":true,"case_editing":true,"ecourt_import":true,
+            "compact_cases":true,"case_workspace":true,"workspace_calendar":true,"case_editing":true,"ecourt_import":true,
             "refresh_schedule":app.store.refresh_policy()?,"court_request_gap_seconds":s.request_gap_seconds,
             "calendar_configured":app.google.configured()?,"verdict_checks_per_day":s.verdict_checks_per_day,
             "verdict_retry_minutes":s.verdict_retry_minutes,"watch_hours":[s.watch_start_hour,s.watch_end_hour]})))
@@ -410,6 +411,17 @@ struct Filter {
     page: Option<usize>,
     page_size: Option<usize>,
     case_id: Option<String>,
+    #[serde(default)]
+    compact: bool,
+    detail_id: Option<String>,
+    #[serde(default)]
+    known: String,
+}
+
+async fn poll(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
+    Ok(Json(
+        blocking(move || app.store.poll_status(app.google.configured()?)).await?,
+    ))
 }
 
 async fn cases(State(app): State<Arc<App>>, Query(q): Query<Filter>) -> Reply<Json<Value>> {
@@ -418,16 +430,21 @@ async fn cases(State(app): State<Arc<App>>, Query(q): Query<Filter>) -> Reply<Js
     if !(1..=100).contains(&size)
         || page == 0
         || q.q.chars().count() > 200
+        || q.known.len() > 2500
+        || q.detail_id.as_ref().is_some_and(|id| !valid_case_id(id))
         || q.case_id.as_ref().is_some_and(|id| !valid_case_id(id))
     {
         return Err(invalid("검색 조건을 확인하세요."));
     }
     Ok(Json(
         blocking(move || {
-            let selector = q
-                .case_id
-                .as_deref()
-                .map_or(CaseSelector::Search(&q.q), CaseSelector::Exact);
+            let selector = CaseSelector {
+                search: &q.q,
+                exact: q.case_id.as_deref(),
+                compact: q.compact,
+                detail: q.detail_id.as_deref(),
+                known: &q.known,
+            };
             app.store.page(
                 selector,
                 page,
@@ -766,9 +783,14 @@ async fn events(State(app): State<Arc<App>>, Path(id): Path<String>) -> Reply<Js
     ))
 }
 
-async fn logs(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
+#[derive(Deserialize)]
+struct LogQuery {
+    since: Option<i64>,
+}
+
+async fn logs(State(app): State<Arc<App>>, Query(query): Query<LogQuery>) -> Reply<Json<Value>> {
     Ok(Json(
-        json!({"logs":blocking(move||app.store.logs()).await?}),
+        json!({"logs":blocking(move||app.store.logs(query.since)).await?}),
     ))
 }
 
