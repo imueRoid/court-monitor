@@ -9,6 +9,8 @@ const finishedTab = $("finished-tab");
 let activeDashboardTab;
 let searchTimer;
 let caseReload;
+let lastLogId;
+let lastChangeId;
 let bulkRefresh;
 let startingBulkRefresh = false;
 let bulkRefreshError = "";
@@ -71,9 +73,12 @@ function selectCaseTab(tab, {load = true} = {}) {
   if(load && state.config)reload().catch(error=>notice(error.message,true));
 }
 
-const selectDashboardTab = bindTabs([workspaceTab, dashboardTab, settingsTab], tab => {
+const selectDashboardTab = bindTabs([workspaceTab, dashboardTab, settingsTab], (tab, {load = true} = {}) => {
   activeDashboardTab = tab;
   placeGoogleCard();
+  if (tab === dashboardTab && load && state.config?.compact_cases) {
+    void reload().catch(error => notice(error.message, true));
+  }
   if (tab === workspaceTab) {
     void reloadWorkspace();
     void loadWorkspaceCalendar();
@@ -221,12 +226,18 @@ function button(text,run){const el=node("button",text,"secondary");el.addEventLi
 function hearingText(hearing) {
   return [hearing.day, hearing.clock, hearing.kind].filter(Boolean).join(" ");
 }
-function renderCases(){
+function renderCases(patch = false){
   const table=$("cases");
   const focusedCase=document.activeElement?.classList.contains("case-link")?document.activeElement.dataset.caseId:null;
   const focusedDetail=detailCard.contains(document.activeElement)?document.activeElement:null;
-  detailCard.remove();
-  table.replaceChildren();
+  const existing = patch ? [...table.querySelectorAll("tr[data-case-id]")] : [];
+  const reuse = patch && existing.length === state.cases.length && state.cases.every((row, i) =>
+    existing[i].dataset.caseId === row.id &&
+    existing[i].classList.contains("case-expanded") === (row.id === state.selected));
+  if (!reuse) {
+    detailCard.remove();
+    table.replaceChildren();
+  }
   if(!state.cases.some(row=>row.id===state.selected))state.selected=null;
   $("case-list").setAttribute("aria-busy",String(state.scopeLoading));
   $("empty").hidden=state.cases.length>0;
@@ -241,9 +252,16 @@ function renderCases(){
   $("next-page").disabled=state.page>=state.pages;
   $("clear-exact-case").hidden=!state.exactCase;
   renderSelection();
-  for(const row of state.cases){
+  for(const [index,row] of state.cases.entries()){
     const expanded=state.selected===row.id;
+    const old = reuse && existing[index];
+    if (old && row.version && old.dataset.version === row.version) {
+      if (expanded) renderCaseWorkspace(row);
+      continue;
+    }
     const tr=node("tr",undefined,expanded?"case-expanded":"");
+    tr.dataset.caseId = row.id;
+    if (row.version) tr.dataset.version = row.version;
     const checkCell=node("td");
     const check=node("input",undefined,"case-checkbox");
     check.type="checkbox";check.checked=state.checked.has(row.id);check.dataset.caseId=row.id;
@@ -256,7 +274,26 @@ function renderCases(){
     link.dataset.caseId=row.id;
     link.setAttribute("aria-expanded",String(expanded));
     if(expanded)link.setAttribute("aria-controls","detail-card");
-    link.addEventListener("click",()=>{state.selected=expanded?null:row.id;renderCases();if(!expanded)refreshDetail(row);});
+    link.addEventListener("click", async () => {
+      state.selected = expanded ? null : row.id;
+      if (expanded || row.observed) {
+        renderCases();
+      } else {
+        // Read saved details even for finalized cases. Only refreshDetail
+        // may request a new court lookup, under the existing eligibility rules.
+        try { await reload(); }
+        catch (error) {
+          if (state.selected === row.id) {
+            state.selected = null;
+            renderCases();
+            notice(error.message, true);
+          }
+          return;
+        }
+      }
+      const selected = state.cases.find(item => item.id === state.selected);
+      if (!expanded && selected?.id === row.id) void refreshDetail(selected);
+    });
     const caseNumberActions = node("div", undefined, "case-number-actions");
     caseNumberActions.append(link);
     if (state.config?.case_editing) {
@@ -299,11 +336,14 @@ function renderCases(){
     else group.append(button(row.active?"중지":"재개",()=>api(`/cases/${row.id}/active`,{active:!row.active})));
     actions.append(group);
     tr.append(checkCell,caseCell,node("td",row.party),status,day,checked,sync,actions);
-    table.append(tr);
-    if(expanded){
-      const detailRow=node("tr",undefined,"case-detail-row");
-      const cell=node("td");cell.colSpan=8;
-      cell.append(detailCard);detailRow.append(cell);table.append(detailRow);
+    if (old) old.replaceWith(tr);
+    else table.append(tr);
+    if(expanded && row.observed){
+      if (!old || !table.contains(detailCard)) {
+        const detailRow=node("tr",undefined,"case-detail-row");
+        const cell=node("td");cell.colSpan=8;
+        cell.append(detailCard);detailRow.append(cell);tr.after(detailRow);
+      }
       renderDetail(row);
       if (focusedDetail && !focusedDetail.hidden) focusedDetail.focus({preventScroll:true});
     }
@@ -407,8 +447,8 @@ async function refreshDetail(row){
   try{await api("/cases/"+row.id+"/detail-refresh",{});await reload();}
   catch(error){state.detailRequests.delete(row.id);state.detailErrors.set(row.id,"최신 조회 요청 실패: "+error.message);if(state.selected===row.id)renderDetail(row);}
 }
-function reload() {
-  const pending = fetchCases();
+function reload(periodic = false) {
+  const pending = fetchCases(periodic);
   caseReload = pending;
   return pending.finally(() => {
     if (caseReload === pending) caseReload = null;
@@ -463,7 +503,7 @@ for (const control of document.querySelectorAll("[data-bulk-refresh]")) {
 
 async function pollCases() {
   try {
-    if (!caseReload) await reload();
+    if (!document.hidden && !caseReload) await reload(true);
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -471,26 +511,72 @@ async function pollCases() {
   }
 }
 
-async function fetchCases(){
-  const request=++state.request;
-  const params=new URLSearchParams({scope:state.scope,q:state.query,page:state.page,page_size:state.pageSize});
-  if(state.exactCase)params.set("case_id",state.exactCase);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !state.config) return;
+  void reload().catch(error => notice(error.message, true));
+  if (activeDashboardTab === workspaceTab) void loadWorkspaceCalendar();
+});
+
+async function fetchCases(periodic){
+  const request = ++state.request;
+  const compact = state.config?.compact_cases;
+  const listVisible = !compact || activeDashboardTab === dashboardTab;
   const signal = AbortSignal.timeout(30_000);
-  let data,logData;
-  try{[data,logData]=await Promise.all([api(`/cases?${params}`, undefined, signal),api("/logs", undefined, signal)]);}
-  catch(error){
+  const previous = new Map(state.cases.map(row => [row.version, row]));
+  let data, logData;
+  try {
+    if (listVisible) {
+      const params = new URLSearchParams({scope:state.scope,q:state.query,page:state.page,page_size:state.pageSize});
+      if (state.exactCase) params.set("case_id",state.exactCase);
+      if (compact) {
+        params.set("compact","true");
+        if (state.selected) params.set("detail_id",state.selected);
+        const known = [...previous.keys()].filter(Boolean);
+        if (known.length) params.set("known",known.join(","));
+      }
+      const logs = compact && lastLogId !== undefined ? "/logs?since=" + lastLogId : "/logs";
+      [data,logData] = await Promise.all([api("/cases?" + params, undefined, signal),api(logs, undefined, signal)]);
+    } else {
+      data = await api("/poll", undefined, signal);
+    }
+  } catch(error) {
     if(request!==state.request)return;
-    state.scopeLoading=false;
-    renderCases();
+    if (listVisible && state.scopeLoading) {
+      state.scopeLoading=false;
+      renderCases();
+    }
     throw error;
   }
   if(request!==state.request)return;
-  if (data.refresh_schedule && state.config) state.config.refresh_schedule = data.refresh_schedule;
+  const scheduleChanged = JSON.stringify(data.refresh_schedule) !== JSON.stringify(state.config.refresh_schedule);
+  if (data.refresh_schedule) state.config.refresh_schedule = data.refresh_schedule;
   renderBulkRefresh(data.bulk_refresh);
-  Object.assign(state,{scopeLoading:false,scopeTotal:data.scope_total,cases:data.cases,page:data.page,pages:data.pages,total:data.total,metrics:data.metrics});
-  renderCases();
-  $("logs").replaceChildren();
-  for(const log of logData.logs){const item=node("li");item.append(node("time",fmt(log.at)),node("span",log.message,log.level==="error"?"error":""));$("logs").append(item);}
+  if (listVisible) {
+    const cases = data.cases.map(row => row.version && previous.get(row.version) || row);
+    const changed = state.scopeLoading || state.total !== data.total || state.scopeTotal !== data.scope_total ||
+      state.page !== data.page || state.pages !== data.pages || scheduleChanged ||
+      cases.length !== state.cases.length || cases.some((row,i) => row !== state.cases[i]) ||
+      JSON.stringify(data.metrics) !== JSON.stringify(state.metrics);
+    Object.assign(state,{scopeLoading:false,scopeTotal:data.scope_total,cases,page:data.page,pages:data.pages,total:data.total,metrics:data.metrics});
+    if (!periodic || changed) renderCases(periodic && !scheduleChanged);
+    else if (state.selected) {
+      const selected = cases.find(row => row.id === state.selected);
+      if (selected) renderCaseWorkspace(selected);
+    }
+    if (logData.logs) {
+      lastLogId = logData.logs[0]?.id ?? 0;
+      $("logs").replaceChildren();
+      for (const log of logData.logs) {
+        const item = node("li");
+        item.append(node("time",fmt(log.at)),node("span",log.message,log.level==="error"?"error":""));
+        $("logs").append(item);
+      }
+    }
+  } else {
+    if (activeDashboardTab === workspaceTab && lastChangeId !== undefined && data.last_change !== lastChangeId
+        && workspaceState.panel === "changes" && !workspaceState.older) void reloadWorkspace();
+    lastChangeId = data.last_change;
+  }
   if (data.calendar_configured !== state.calendarConfigured) {
     const google = await api("/google/status", undefined, signal).catch(() => null);
     if (request !== state.request) return;

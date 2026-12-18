@@ -60,3 +60,17 @@ CREATE TABLE IF NOT EXISTS google_oauth_states (
 CREATE TABLE IF NOT EXISTS google_shared_results (
     id TEXT PRIMARY KEY, claim_hash TEXT NOT NULL, expires REAL NOT NULL, result TEXT
 );
+
+-- Derived values only. Plain SQL triggers also invalidate the index when an older
+-- application writes to the database after a rollback.
+CREATE TABLE IF NOT EXISTS case_listing (
+    case_id TEXT PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE,
+    finished INTEGER NOT NULL, upcoming TEXT, computed_ms INTEGER NOT NULL,
+    through_ms INTEGER NOT NULL, search_text TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS case_listing_changed
+AFTER UPDATE OF snapshot,court,case_number,party ON cases
+WHEN NEW.snapshot IS NOT OLD.snapshot OR NEW.court IS NOT OLD.court
+  OR NEW.case_number IS NOT OLD.case_number OR NEW.party IS NOT OLD.party
+BEGIN DELETE FROM case_listing WHERE case_id=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS case_listing_deleted AFTER DELETE ON cases
+BEGIN DELETE FROM case_listing WHERE case_id=OLD.id; END;

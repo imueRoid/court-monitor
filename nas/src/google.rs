@@ -601,27 +601,34 @@ impl Google {
     }
 
     fn claim_sync(&self) -> Result<Option<(String, Option<&'static str>, Event)>> {
-        if !self.configured()? {
-            return Ok(None);
-        }
-        let oauth = self.store.meta::<String>("google_mode")?.as_deref() == Some("oauth");
+        // The gate serializes Google configuration changes. Read the mode,
+        // target and credentials once, before taking the SQLite writer lock.
+        let mut db = self.store.connection()?;
+        let oauth = value(&db, "google_mode")? == "oauth";
         let target = if oauth {
-            text(
-                &self
-                    .store
-                    .meta::<Value>("google_calendar")?
-                    .unwrap_or_default()["id"],
-            )
-            .to_owned()
+            let id = text(&value(&db, "google_calendar")?["id"]).to_owned();
+            if id.is_empty() || value(&db, "google_tokens")?.is_null() {
+                return Ok(None);
+            }
+            id
         } else {
+            if self.settings.calendar_id.is_empty()
+                || !self
+                    .service_info()
+                    .is_ok_and(|c| c["type"] == "service_account")
+            {
+                return Ok(None);
+            }
             self.settings.calendar_id.clone()
         };
-        let key = oauth.then_some("google_tokens");
-        self.store.write(|db| calendar_target(db, &target))?;
-        Ok(self
-            .store
-            .claim_event(now())?
-            .map(|event| (target, key, event)))
+        if Store::calendar_idle(&db, now(), &target)? {
+            return Ok(None);
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        calendar_target(&tx, &target)?;
+        let event = Store::claim_in(&tx, now(), &target)?;
+        tx.commit()?;
+        Ok(event.map(|event| (target, oauth.then_some("google_tokens"), event)))
     }
 
     fn finish_sync(&self, event: &Event, result: Result<Option<(StatusCode, u32)>>) -> Result<()> {

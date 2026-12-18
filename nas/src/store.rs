@@ -29,6 +29,8 @@ use std::{
 #[path = "case_activity.rs"]
 mod case_activity;
 pub use case_activity::ChangeFilter;
+#[path = "case_listing.rs"]
+mod case_listing;
 #[path = "case_refresh.rs"]
 mod case_refresh;
 pub use case_refresh::RefreshPolicy;
@@ -41,6 +43,7 @@ pub use ecourt_xlsx::{
 #[derive(Clone)]
 pub struct Store {
     pub path: PathBuf,
+    heartbeat: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Deserialize)]
@@ -68,9 +71,13 @@ pub enum CaseScope {
     Finished,
 }
 
-pub enum CaseSelector<'a> {
-    Search(&'a str),
-    Exact(&'a str),
+#[derive(Default)]
+pub struct CaseSelector<'a> {
+    pub search: &'a str,
+    pub exact: Option<&'a str>,
+    pub compact: bool,
+    pub detail: Option<&'a str>,
+    pub known: &'a str,
 }
 
 #[derive(Serialize)]
@@ -85,7 +92,10 @@ pub struct BulkRefresh {
 
 impl<'a> From<&'a str> for CaseSelector<'a> {
     fn from(query: &'a str) -> Self {
-        Self::Search(query)
+        Self {
+            search: query,
+            ..Default::default()
+        }
     }
 }
 
@@ -221,7 +231,10 @@ impl Store {
             path.parent()
                 .ok_or_else(|| anyhow!("database needs a containing directory"))?,
         )?;
-        let this = Self { path };
+        let this = Self {
+            path,
+            heartbeat: Default::default(),
+        };
         let db = this.connection()?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(include_str!("schema.sql"))?;
@@ -254,11 +267,28 @@ impl Store {
             if !has_delete_calendar {
                 db.execute("ALTER TABLE events ADD COLUMN delete_calendar TEXT NOT NULL DEFAULT ''", [])?;
             }
+            // Existing databases might not yet have held/delete_calendar until the migrations above.
+            db.execute_batch("CREATE INDEX IF NOT EXISTS pending_calendar_events ON events(next_sync)
+                WHERE (NOT held AND payload_hash!=synced_hash) OR delete_calendar!='';")?;
             case_activity::restore_case_links(db)?;
             repair_masked_appeal_parties(db, now())?;
             Ok(())
         })?;
         Ok(this)
+    }
+
+    pub fn heartbeat(&self, at: f64) {
+        self.heartbeat
+            .store(at.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn last_heartbeat(&self, db: &Connection) -> Result<Option<f64>> {
+        let value = self.heartbeat.load(std::sync::atomic::Ordering::Relaxed);
+        if value == 0 {
+            meta(db, "worker_heartbeat")
+        } else {
+            Ok(Some(f64::from_bits(value)))
+        }
     }
 
     pub fn connection(&self) -> Result<Connection> {
@@ -506,68 +536,25 @@ impl Store {
         let time = now();
         let moment = local(time, zone);
         let today = moment.date_naive().to_string();
-        conn.create_scalar_function(
-            "searchable_text",
-            4,
-            FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                let court = ctx.get::<String>(0)?;
-                let number = ctx.get::<String>(1)?;
-                let party = ctx.get::<String>(2)?;
-                let raw: Value = serde_json::from_str(&ctx.get::<String>(3)?).unwrap_or_default();
-                let mut text = format!(
-                    "{court} {number} {party} {} {}",
-                    raw["case_category"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| category(&number, "")),
-                    raw["party_role"].as_str().unwrap_or("")
-                );
-                for key in ["summary", "hearings", "progress"] {
-                    append_text(&raw[key], &mut text);
-                }
-                Ok(fold(&text))
-            },
-        )?;
-        conn.create_scalar_function(
-            "case_finished",
-            1,
-            FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| Ok(Observation::read(&ctx.get::<String>(0)?).is_ok_and(|o| o.order())),
-        )?;
-        conn.create_scalar_function(
-            "upcoming_key",
-            1,
-            FunctionFlags::SQLITE_DETERMINISTIC,
-            move |ctx| {
-                let observed = Observation::read(&ctx.get::<String>(0)?).unwrap_or_default();
-                Ok(observed
-                    .next(moment)
-                    .map(|h| format!("{}T{}", h.day, h.clock)))
-            },
-        )?;
-        let db = conn.transaction()?;
-        let (mut predicates, terms) = match selector.into() {
-            CaseSelector::Search(query) => {
-                let terms: Vec<String> = query.split_whitespace().map(fold).collect();
-                (
-                    vec![
-                        "instr(searchable_text(c.court,c.case_number,c.party,c.snapshot),?)>0";
-                        terms.len()
-                    ],
-                    terms,
-                )
-            }
-            CaseSelector::Exact(id) => (vec!["c.id=?"], vec![id.to_owned()]),
+        let db = case_listing::snapshot(&mut conn, moment)?;
+        let CaseSelector {
+            search,
+            exact,
+            compact,
+            detail,
+            known,
+        } = selector.into();
+        let known: BTreeSet<_> = known.split(',').collect();
+        let (mut predicates, terms) = if let Some(id) = exact {
+            (vec!["c.id=?"], vec![id.to_owned()])
+        } else {
+            let terms: Vec<_> = search.split_whitespace().map(fold).collect();
+            (vec!["instr(l.search_text,?)>0"; terms.len()], terms)
         };
         match scope {
             CaseScope::All => {}
-            CaseScope::Ongoing => {
-                predicates.push("NOT (case_finished(c.snapshot) OR c.state='other_counsel')")
-            }
-            CaseScope::Finished => {
-                predicates.push("(case_finished(c.snapshot) OR c.state='other_counsel')")
-            }
+            CaseScope::Ongoing => predicates.push("NOT (l.finished OR c.state='other_counsel')"),
+            CaseScope::Finished => predicates.push("(l.finished OR c.state='other_counsel')"),
         };
         let filter = if predicates.is_empty() {
             String::new()
@@ -575,7 +562,7 @@ impl Store {
             format!("WHERE {}", predicates.join(" AND "))
         };
         let (total, finished, monitoring, waiting): (i64, i64, i64, i64) = db.query_row(
-            "WITH status AS MATERIALIZED (SELECT active,state,next_check,(case_finished(snapshot) OR state='other_counsel') AS finished FROM cases)
+            "WITH status AS (SELECT active,state,next_check,(l.finished OR state='other_counsel') AS finished FROM cases c JOIN case_listing l ON l.case_id=c.id)
             SELECT COUNT(*),COALESCE(SUM(finished),0),COALESCE(SUM(active=1 AND (NOT finished OR next_check IS NOT NULL)),0),
             COALESCE(SUM(active=1 AND NOT finished AND state='awaiting_order'),0) FROM status",
             [],
@@ -591,7 +578,9 @@ impl Store {
             scope_total
         } else {
             db.query_row(
-                &format!("SELECT COUNT(*) FROM cases c {filter}"),
+                &format!(
+                    "SELECT COUNT(*) FROM cases c JOIN case_listing l ON l.case_id=c.id {filter}"
+                ),
                 params_from_iter(terms.iter()),
                 |r| r.get(0),
             )?
@@ -599,14 +588,20 @@ impl Store {
         let count = usize::try_from(count)?;
         let pages = count.div_ceil(size).max(1);
         let page = page.min(pages);
-        let query = format!("SELECT c.*, COALESCE(e.pending,0) AS calendar_pending, COALESCE(e.error,'') AS calendar_error,
+        let query = format!("WITH page AS MATERIALIZED (
+            SELECT c.id,l.upcoming,c.created FROM cases c JOIN case_listing l ON l.case_id=c.id {filter}
+            ORDER BY l.upcoming ASC NULLS LAST,c.created DESC,c.id DESC LIMIT {size} OFFSET {}
+            )
+            SELECT c.*,
+            (SELECT COUNT(*) FROM events e WHERE e.case_id=c.id AND c.state!='other_counsel'
+             AND NOT e.held AND e.payload_hash!=e.synced_hash) AS calendar_pending,
+            COALESCE((SELECT MAX(e.last_error) FROM events e WHERE e.case_id=c.id
+             AND c.state!='other_counsel' AND NOT e.held),'') AS calendar_error,
             (SELECT json_group_array(counterclaim_number ORDER BY counterclaim_number)
              FROM case_counterclaims x WHERE x.case_id=c.id AND x.court=c.court AND x.main_number=c.case_number) AS counterclaims,
             EXISTS(SELECT 1 FROM case_bulk_refresh b WHERE b.case_id=c.id AND b.outcome='pending') AS bulk_pending
-            FROM cases c LEFT JOIN (SELECT e.case_id, SUM(e.payload_hash!=e.synced_hash) AS pending, MAX(e.last_error) AS error
-                FROM events e JOIN cases owner ON owner.id=e.case_id
-                WHERE owner.state!='other_counsel' AND NOT e.held GROUP BY e.case_id) e
-            ON e.case_id=c.id {filter} ORDER BY upcoming_key(c.snapshot) ASC NULLS LAST,c.created DESC,c.id DESC LIMIT {size} OFFSET {}",size*(page-1));
+            FROM page JOIN cases c ON page.id=c.id
+            ORDER BY page.upcoming ASC NULLS LAST,page.created DESC,c.id DESC",size*(page-1));
         let mut statement = db.prepare(&query)?;
         let mut rows = statement.query(params_from_iter(terms.iter()))?;
         let mut cases = Vec::new();
@@ -636,7 +631,8 @@ impl Store {
             } else {
                 &observed.case_category
             };
-            cases.push(json!({"id":row.get::<_,String>("id")?,"court":row.get::<_,String>("court")?,"case_number":number,
+            let id: String = row.get("id")?;
+            let mut item = json!({"id":id,"court":row.get::<_,String>("court")?,"case_number":number,
                 "party":row.get::<_,String>("party")?,"representative":representative,"lawyer_name":lawyer_name,"active":row.get::<_,i64>("active")?,"state":state,
                 "higher_case_origin":row.get::<_,String>("higher_case_origin")?,
                 "counterclaims":serde_json::from_str::<Vec<String>>(&row.get::<_, String>("counterclaims")?)?,
@@ -644,10 +640,26 @@ impl Store {
                 "next_check":row.get::<_,Option<f64>>("next_check")?,
                 "last_error":row.get::<_,String>("last_error")?,"verdict_day":verdict_day,"judgment_stage":judgment_stage,
                 "verdict_count":row.get::<_,u32>("verdict_count")?,"calendar_pending":row.get::<_,i64>("calendar_pending")?,
-                "calendar_error":row.get::<_,String>("calendar_error")?,"observed":observed,"case_category":case_category,
+                "calendar_error":row.get::<_,String>("calendar_error")?,"case_category":case_category,
                 "party_role":observed.party_role,"finalized":state=="done" && observed.finalized(),"refresh_pending":row.get::<_,bool>("manual")?||row.get::<_,f64>("lease_until")?>time||row.get::<_,bool>("bulk_pending")?,
-                "next_hearing":next_hearing,"show_progress":!observed.order(),
-                "progress_interval":if observed.order(){Value::Null}else{observed.interval(moment)}}));
+                "next_hearing":next_hearing,"show_progress":!observed.order()});
+            if !compact || detail == Some(&id) {
+                item["progress_interval"] = if observed.order() {
+                    Value::Null
+                } else {
+                    observed.interval(moment)
+                };
+                item["observed"] = serde_json::to_value(observed)?;
+            }
+            if compact {
+                let version = hash(serde_json::to_vec(&item)?);
+                let token = &version[..24];
+                if known.contains(token) {
+                    item = json!({"id":id});
+                }
+                item["version"] = json!(token);
+            }
+            cases.push(item);
         }
         let pending: i64 = db.query_row(
             "SELECT COUNT(*) FROM events e JOIN cases c ON c.id=e.case_id
@@ -655,12 +667,14 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        Ok(
-            json!({"cases":cases,"total":count,"scope_total":scope_total,"page":page,"page_size":size,"pages":pages,
+        drop(rows);
+        drop(statement);
+        let result = json!({"cases":cases,"total":count,"scope_total":scope_total,"page":page,"page_size":size,"pages":pages,
             "metrics":{"total":total,"ongoing":ongoing,"monitoring":monitoring,"waiting":waiting,"pending":pending},
             "bulk_refresh":bulk_refresh_status(&db)?,"refresh_schedule":case_refresh::refresh_state(&db)?.policy,
-            "worker_heartbeat":meta::<Value>(&db,"worker_heartbeat")?,"calendar_configured":calendar_configured}),
-        )
+            "worker_heartbeat":self.last_heartbeat(&db)?,"calendar_configured":calendar_configured});
+        db.commit()?;
+        Ok(result)
     }
 
     pub fn export(&self) -> Result<Value> {
@@ -677,8 +691,27 @@ impl Store {
         Ok(json!({"exported_at":now(),"cases":cases}))
     }
 
-    pub fn logs(&self) -> Result<Vec<Value>> {
+    pub fn poll_status(&self, configured: bool) -> Result<Value> {
         let db = self.connection()?;
+        let latest: i64 =
+            db.query_row("SELECT COALESCE(MAX(id),0) FROM case_changes", [], |row| {
+                row.get(0)
+            })?;
+        Ok(
+            json!({"bulk_refresh":bulk_refresh_status(&db)?,"refresh_schedule":case_refresh::refresh_state(&db)?.policy,
+            "calendar_configured":configured,"last_change":latest}),
+        )
+    }
+
+    pub fn logs(&self, since: Option<i64>) -> Result<Option<Vec<Value>>> {
+        let db = self.connection()?;
+        if let Some(since) = since {
+            let latest: i64 =
+                db.query_row("SELECT COALESCE(MAX(id),0) FROM logs", [], |row| row.get(0))?;
+            if latest == since {
+                return Ok(None);
+            }
+        }
         let mut stmt =
             db.prepare("SELECT id,case_id,at,level,message FROM logs ORDER BY id DESC LIMIT 100")?;
         let list = stmt
@@ -689,7 +722,7 @@ impl Store {
                 )
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(list)
+        Ok(Some(list))
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Value>> {
@@ -993,29 +1026,48 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn claim_event(&self, at: f64) -> Result<Option<Event>> {
         self.write(|db| {
             let target: String = meta(db, "calendar_target")?.unwrap_or_default();
-            let mut event = db
-                .query_row(
-                    "SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
-                WHERE e.next_sync<=?1 AND e.lease_until<=?1 AND
+            Self::claim_in(db, at, &target)
+        })
+    }
+
+    pub fn calendar_idle(db: &Connection, at: f64, target: &str) -> Result<bool> {
+        if meta::<String>(db, "calendar_target")?.as_deref() != Some(target) {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM events
+            WHERE ((NOT held AND payload_hash!=synced_hash) OR delete_calendar!='')
+            AND next_sync<=?1 AND lease_until<=?1 AND (delete_calendar='' OR delete_calendar=?2))",
+            params![at, target],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn claim_in(db: &Connection, at: f64, target: &str) -> Result<Option<Event>> {
+        let mut event = db
+            .query_row(
+                "SELECT e.* FROM events e JOIN cases c ON c.id=e.case_id
+                WHERE ((NOT e.held AND e.payload_hash!=e.synced_hash) OR e.delete_calendar!='')
+                AND e.next_sync<=?1 AND e.lease_until<=?1 AND
                 ((c.state!='other_counsel' AND NOT e.held AND e.payload_hash!=e.synced_hash)
                     OR (e.delete_calendar!='' AND e.delete_calendar=?2))
                 ORDER BY e.next_sync LIMIT 1",
-                    params![at, target],
-                    event_row,
-                )
-                .optional()?;
-            if let Some(event) = &mut event {
-                event.lease = hex::encode(random::<16>()?);
-                db.execute(
-                    "UPDATE events SET lease_token=?1,lease_until=?2 WHERE id=?3",
-                    params![event.lease, at + 180.0, event.id],
-                )?;
-            }
-            Ok(event)
-        })
+                params![at, target],
+                event_row,
+            )
+            .optional()?;
+        if let Some(event) = &mut event {
+            event.lease = hex::encode(random::<16>()?);
+            db.execute(
+                "UPDATE events SET lease_token=?1,lease_until=?2 WHERE id=?3",
+                params![event.lease, at + 180.0, event.id],
+            )?;
+        }
+        Ok(event)
     }
 
     pub fn reconcile_saved_calendar_cancellations(&self, at: f64) -> Result<()> {
@@ -2187,7 +2239,7 @@ mod tests {
         assert_eq!(job.lawyer_name, "박가상");
         store.complete(&job, found, at, &settings)?;
         assert_eq!(
-            store.logs()?[0]["message"],
+            store.logs(None)?.unwrap()[0]["message"],
             "2026가단105 정보 조회 완료 · 다른 대리인이 확인되어 자동 조회를 종료했습니다."
         );
         assert_eq!(store.detail_refresh(id)?.unwrap()["queued"], false);
@@ -2221,7 +2273,7 @@ mod tests {
         };
         store.complete(&job, updates, at + 1.0, &settings)?;
         assert_eq!(
-            store.logs()?[0]["message"],
+            store.logs(None)?.unwrap()[0]["message"],
             "2026가단105 정보 조회 완료(새 정보 2건) · 종료된 사건의 진행 내역을 수동으로 확인했습니다."
         );
         let row = &stopped()?["cases"][0];
@@ -2401,8 +2453,28 @@ mod tests {
             }
             Ok(())
         })?;
+        assert!(Store::calendar_idle(
+            &store.connection()?,
+            at,
+            "example-calendar"
+        )?);
+        assert!(!Store::calendar_idle(
+            &store.connection()?,
+            at,
+            "new-calendar"
+        )?);
         store.reconcile_saved_calendar_cancellations(at)?;
+        assert!(!Store::calendar_idle(
+            &store.connection()?,
+            at,
+            "example-calendar"
+        )?);
         let deletion = store.claim_event(at)?.unwrap();
+        assert!(Store::calendar_idle(
+            &store.connection()?,
+            at,
+            "example-calendar"
+        )?);
         assert_eq!(deletion.id, format!("{}-2026-12-10", ids[0]));
         assert_eq!(deletion.delete_calendar, "example-calendar");
         store.event_synced(&deletion, at)?;
@@ -2725,7 +2797,7 @@ mod tests {
         };
         store.complete(&job, decided, at, &settings)?;
         assert_eq!(
-            store.logs()?[0]["message"],
+            store.logs(None)?.unwrap()[0]["message"],
             "2024가단10 정보 조회 완료(새 정보 1건) · 주문 확인"
         );
         assert_eq!(store.detail_refresh(id)?.unwrap()["reason"], "requested");

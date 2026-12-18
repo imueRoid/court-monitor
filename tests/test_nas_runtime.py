@@ -129,6 +129,22 @@ class NativeNasTests(unittest.TestCase):
                 self.assertEqual(requests.get(base + "/api/workspace/changes", timeout=2).status_code, 401)
                 bootstrap = session.get(base + "/api/bootstrap", timeout=2).json()
                 self.assertTrue(bootstrap["diagnostics_available"])
+                self.assertTrue(bootstrap["compact_cases"])
+                self.assertEqual(requests.get(base + "/api/poll", timeout=2).status_code, 401)
+                status = session.get(base + "/api/poll", timeout=2).json()
+                self.assertNotIn("cases", status)
+                self.assertEqual(status["refresh_schedule"], bootstrap["refresh_schedule"])
+                compact = session.get(base + "/api/cases?compact=true", timeout=2).json()["cases"][0]
+                self.assertNotIn("observed", compact)
+                options = {"compact": "true", "known": compact["version"]}
+                repeated = session.get(base + "/api/cases", params=options, timeout=2).json()["cases"]
+                self.assertEqual(repeated, [{"id": key, "version": compact["version"]}])
+                options["detail_id"] = key
+                expanded = session.get(base + "/api/cases", params=options, timeout=2).json()["cases"][0]
+                self.assertIn("observed", expanded)
+                logs = session.get(base + "/api/logs", timeout=2).json()["logs"]
+                since = logs[0]["id"] if logs else 0
+                self.assertIsNone(session.get(base + "/api/logs", params={"since": since}, timeout=2).json()["logs"])
                 self.assertEqual(bootstrap["csrf_token"], legacy_auth.csrf_token(legacy_session))
                 self.assertEqual(bootstrap["google"]["calendar_id"], "fixture-calendar")
                 representative_url = f"{base}/api/cases/{key}/representative"

@@ -23,14 +23,14 @@ function caseWorkspaceLink(record, label = workspaceCaseLabel(record)) {
 }
 
 async function openWorkspaceCase(record) {
-  selectDashboardTab(dashboardTab);
+  selectDashboardTab(dashboardTab, {load:false});
   state.checked.clear();
   clearTimeout(searchTimer);
   const scopeTab = record.finished ? finishedTab : $("ongoing-tab");
   const otherTab = record.finished ? $("ongoing-tab") : finishedTab;
   function searchTab(tab) {
     selectCaseViewTab(tab, {load:false});
-    Object.assign(state, {exactCase:record.id, query:"", page:1});
+    Object.assign(state, {exactCase:record.id, selected:record.id, query:"", page:1});
     $("case-search").value = "";
     return reload();
   }
@@ -125,6 +125,7 @@ async function reloadWorkspace({older = false} = {}) {
       if (older && workspaceState.nextChange) query.set("before", workspaceState.nextChange);
       const data = await api("/workspace/changes?" + query, undefined, signal);
       if (request !== workspaceState.request) return;
+      workspaceState.older = older;
       if (older) $("change-list").append(...data.items.map(workspaceChange));
       else workspaceRows("change-list", data.items, "선택한 유형의 변경사항이 없습니다.", workspaceChange);
       workspaceState.nextChange = data.next_before;

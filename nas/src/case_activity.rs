@@ -971,7 +971,10 @@ mod tests {
         assert_eq!(detail["deadlines"][0]["source"], "보정명령등본 송달 · 도달");
         assert_eq!(detail["pending_events"][0]["error"], "캘린더 오류");
         let results = store.page(
-            CaseSelector::Exact(&ids[3]),
+            CaseSelector {
+                exact: Some(&ids[3]),
+                ..Default::default()
+            },
             1,
             10,
             CaseScope::All,
